@@ -1080,7 +1080,10 @@ class TestCometDLongPollWait:
         handled = asyncio.Event()
         received: list[tuple[str, list[Any]]] = []
 
-        async def handle_command(params: tuple[str, list[Any]]) -> dict[str, Any]:
+        async def handle_command(
+            params: tuple[str, list[Any]],
+            language: str = "",  # noqa: ARG001
+        ) -> dict[str, Any]:
             received.append(params)
             handled.set()
             return {}
