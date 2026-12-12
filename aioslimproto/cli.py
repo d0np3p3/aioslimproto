@@ -695,10 +695,12 @@ class SlimProtoCLI:
                 #     priority => <value>, # optional priority value, is passed-through with the response
                 #   }
                 if not msgid:
-                    # If the caller does not want the response, id will be undef
+                    # If the caller does not want the response, id will be undef.
+                    # The request is still executed, only its result is not sent.
                     logger.debug(
                         "Not sending response to request, caller does not want it",
                     )
+                    self._handle_cometd_client_request(cometd_client, cometd_msg)
                 else:
                     # This response is optional, but we do it anyway
                     response.append(
@@ -824,6 +826,8 @@ class SlimProtoCLI:
         async def _handle() -> None:
             try:
                 result = await self._handle_command(cometd_request["data"]["request"])
+                if not cometd_request.get("id"):
+                    return
                 with suppress(asyncio.QueueFull):
                     client.queue.put_nowait(
                         {
