@@ -86,6 +86,8 @@ class SlimCLICommand:
     command: str
     args: list[SlimCLIScalar]
     kwargs: dict[str, SlimCLIScalar]
+    # the Accept-Language the controller sent (SqueezePlay: its locale, lowercase, as "de"), "" when unknown
+    language: str = ""
 
 
 SlimCLICommandHandler = Callable[
@@ -111,6 +113,8 @@ class CometDClient:
     meta_subscriptions: set[str] = field(default_factory=set)
     slim_subscriptions: dict[str, SlimSubscribeMessage] = field(default_factory=dict)
     streaming: bool = False
+    # the Accept-Language of the client's last request, also for the requests its subscriptions repeat
+    language: str = ""
 
 
 def parse_value(
@@ -441,7 +445,9 @@ class SlimProtoCLI:
         """Handle request on JSON-RPC endpoint."""
         command_msg: CommandMessage = await request.json()
         self.logger.debug("Received request: %s", command_msg)
-        cmd_result = await self._handle_command(command_msg["params"])
+        cmd_result = await self._handle_command(
+            command_msg["params"], language=request.headers.get("Accept-Language", "")
+        )
         if cmd_result is None:
             result: CommandErrorMessage = {
                 **command_msg,
@@ -456,9 +462,14 @@ class SlimProtoCLI:
         return web.json_response(result)
 
     def _process_cometd_messages(
-        self, json_msg: list[dict[str, Any]]
+        self, json_msg: list[dict[str, Any]], language: str = ""
     ) -> tuple[CometDClient | None, list[dict[str, Any]], str | None]:
-        """Return the client to stream to (None if final), replies, connection type."""
+        """
+        Return the client to stream to (None if final), replies, connection type.
+
+        :param json_msg: The CometD messages of one request.
+        :param language: The Accept-Language of that request, "" when it had none.
+        """
         logger = self.logger.getChild("cometd")
         # ruff: noqa: PLR0915
         clientid: str = ""
@@ -535,6 +546,8 @@ class SlimProtoCLI:
             # get the cometd_client object for the clientid
             cometd_client = self._cometd_clients[clientid]
             cometd_client.last_seen = int(time.time())
+            if language:
+                cometd_client.language = language
 
             if channel == "/meta/handshake":
                 # handshake message
@@ -736,7 +749,7 @@ class SlimProtoCLI:
         """
         json_msg: list[dict[str, Any]] = await request.json()
         cometd_client, response, connection_type = self._process_cometd_messages(
-            json_msg
+            json_msg, request.headers.get("Accept-Language", "")
         )
         if cometd_client is None:
             return web.json_response(response)
@@ -825,7 +838,9 @@ class SlimProtoCLI:
 
         async def _handle() -> None:
             try:
-                result = await self._handle_command(cometd_request["data"]["request"])
+                result = await self._handle_command(
+                    cometd_request["data"]["request"], language=client.language
+                )
                 if not cometd_request.get("id"):
                     return
                 with suppress(asyncio.QueueFull):
@@ -848,8 +863,15 @@ class SlimProtoCLI:
 
         asyncio.create_task(_handle())
 
-    async def _handle_command(self, params: tuple[str, list[SlimCLIScalar]]) -> Any:
-        """Handle a JSON-RPC or CometD command."""
+    async def _handle_command(
+        self, params: tuple[str, list[SlimCLIScalar]], language: str = ""
+    ) -> Any:
+        """
+        Handle a JSON-RPC or CometD command.
+
+        :param params: The player id and the command with its arguments.
+        :param language: The Accept-Language of the controller that sent it.
+        """
         # Slim request handler
         # {"method":"slim.request","id":1,"params":["aa:aa:ca:5a:94:4c",["status","-", 2, "tags:xcfldatgrKN"]]}
         self.logger.debug("Handling request: %s", str(params))
@@ -861,6 +883,7 @@ class SlimProtoCLI:
             command=command,
             args=args,
             kwargs=kwargs,
+            language=language,
         )
         if (
             player_id

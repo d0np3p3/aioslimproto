@@ -16,6 +16,7 @@ import pytest
 
 from aioslimproto.cli import (
     CometDClient,
+    SlimCLICommand,
     SlimProtoCLI,
     _drop_empty_quality_fields,
     playlist_item_from_media_details,
@@ -1111,6 +1112,78 @@ class TestCometDLongPollWait:
 
         assert received == [["aa:bb:cc:dd:ee:ff", ["connect", "10.0.0.2"]]]
         assert cometd_client.queue.empty()
+
+    @pytest.mark.asyncio
+    async def test_a_command_carries_the_language_of_its_controller(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """A host can answer in the language of the controller, also later."""
+        received: list[SlimCLICommand] = []
+        handled = asyncio.Event()
+
+        def handle(command: SlimCLICommand) -> dict[str, Any]:
+            received.append(command)
+            handled.set()
+            return {}
+
+        cli = SlimProtoCLI(dummy_server, command_handler=handle)
+        handshake_resp = await cli._handle_cometd_client(  # noqa: SLF001
+            Mock(
+                json=AsyncMock(
+                    return_value=[{"channel": "/meta/handshake", "id": "1"}]
+                ),
+                headers={"Accept-Language": "de"},
+            )
+        )
+        clientid = json.loads(handshake_resp.text)[0]["clientId"]
+        request = Mock(
+            json=AsyncMock(
+                return_value=[
+                    {
+                        "channel": "/slim/request",
+                        "id": "2",
+                        "data": {
+                            "request": ["", ["menu", 0, 100]],
+                            "response": f"/{clientid}/slim/request",
+                        },
+                    }
+                ]
+            ),
+            # a request without the header keeps the language the client sent before
+            headers={},
+        )
+        await cli._handle_cometd_client(request)  # noqa: SLF001
+        await asyncio.wait_for(handled.wait(), timeout=2)
+
+        assert received[0].command == "menu"
+        assert received[0].language == "de"
+
+    @pytest.mark.asyncio
+    async def test_a_json_rpc_command_carries_the_language_of_its_controller(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """The JSON-RPC endpoint passes the header on as well."""
+        received: list[SlimCLICommand] = []
+
+        def handle(command: SlimCLICommand) -> dict[str, Any]:
+            received.append(command)
+            return {}
+
+        cli = SlimProtoCLI(dummy_server, command_handler=handle)
+        await cli._handle_jsonrpc_client(  # noqa: SLF001
+            Mock(
+                json=AsyncMock(
+                    return_value={
+                        "id": 1,
+                        "method": "slim.request",
+                        "params": ["", ["menu", 0, 10]],
+                    }
+                ),
+                headers={"Accept-Language": "fr"},
+            )
+        )
+
+        assert received[0].language == "fr"
 
 
 class TestDisplayName:
