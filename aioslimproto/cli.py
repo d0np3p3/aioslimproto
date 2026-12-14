@@ -835,11 +835,13 @@ class SlimProtoCLI:
 
         https://github.com/Logitech/slimserver/blob/public/8.4/Slim/Web/Cometd.pm
         """
+        # taken now, as the next request of the client may change it before the command runs
+        language = client.language
 
         async def _handle() -> None:
             try:
                 result = await self._handle_command(
-                    cometd_request["data"]["request"], language=client.language
+                    cometd_request["data"]["request"], language=language
                 )
                 if not cometd_request.get("id"):
                     return
@@ -1602,10 +1604,12 @@ class SlimProtoCLI:
                 return
 
     def _handle_pipelined_cometd_request(
-        self, client: CometDClient, body: bytes
+        self, client: CometDClient, body: bytes, language: str = ""
     ) -> None:
         """Queue the replies to a request sent on the client's open stream."""
-        _, response, _ = self._process_cometd_messages(json.loads(body))
+        _, response, _ = self._process_cometd_messages(
+            json.loads(body), language=language
+        )
         for msg in response:
             with suppress(asyncio.QueueFull):
                 client.queue.put_nowait(cast("CometDResponse", msg))
@@ -1768,7 +1772,7 @@ class _PipelinedCometDParser:
     """Split the CometD requests a streaming client sends on its open connection."""
 
     def __init__(
-        self, on_request: Callable[[bytes], None], on_close: Callable[[], object]
+        self, on_request: Callable[[bytes, str], None], on_close: Callable[[], object]
     ) -> None:
         """Initialize."""
         self._on_request = on_request
@@ -1784,12 +1788,15 @@ class _PipelinedCometDParser:
                 self._on_close()
                 return True, b""
             length = re.search(rb"(?im)^content-length:\s*(\d+)", head)
+            language = re.search(rb"(?im)^accept-language:[ \t]*([^\r\n]*)", head)
             body_end = head_end + 4 + (int(length.group(1)) if length else 0)
             if len(self._buffer) < body_end:
                 break
             body = self._buffer[head_end + 4 : body_end]
             self._buffer = self._buffer[body_end:]
-            self._on_request(body)
+            self._on_request(
+                body, language.group(1).strip().decode("latin-1") if language else ""
+            )
         return False, b""
 
     def feed_eof(self) -> None:
