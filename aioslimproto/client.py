@@ -636,7 +636,8 @@ class SlimClient:
         return dict(self._alarm)
 
     async def volume_set(self, volume_level: int) -> None:
-        """Send new volume level command to player."""
+        """Send new volume level command to player, clamped to 0..100."""
+        volume_level = max(0, min(100, volume_level))
         if volume_level == self.volume_control.volume:
             return
         self.volume_control.volume = volume_level

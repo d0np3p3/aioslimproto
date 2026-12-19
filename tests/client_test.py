@@ -1779,6 +1779,22 @@ class TestMute:
         assert _gains(self._frames(client, b"audg")[-1]) == expected
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("requested", "expected"), [(150, 100), (101, 100)])
+    async def test_volume_above_100_is_clamped(
+        self, client: SlimClient, requested: int, expected: int
+    ) -> None:
+        """A volume above the scale plays at full volume instead of raising."""
+        client.send_frame = AsyncMock()
+
+        await client.volume_set(requested)
+
+        assert client.volume_level == expected
+        assert _gains(self._frames(client, b"audg")[-1]) == (
+            client.volume_control.old_gain(),
+            int(client.volume_control.new_gain()),
+        )
+
+    @pytest.mark.asyncio
     async def test_volume_set_while_muted(self, client: SlimClient) -> None:
         """A volume change while muted stays silent and is applied on unmute."""
         client.send_frame = AsyncMock()
