@@ -189,13 +189,9 @@ class DiscoveryProtocol:
         addr: tuple[str, int],
     ) -> None:
         """Send TLV discovery response message."""
-        parts = ["E"]  # new discovery format
+        dgram = b"E"  # new discovery format
         for key, value in requestdata.items():
-            if value is None:
-                value = ""  # noqa: PLW2901
-            elif len(value) > 255:
-                # Response too long, truncating to 255 bytes
-                value = value[:255]  # noqa: PLW2901
-            parts.extend((key, chr(len(value)), value))
-        dgram = "".join(parts)
-        self.transport.sendto(dgram.encode(), addr)
+            # the length byte counts bytes: truncate to 255 without splitting a character
+            encoded = (value or "").encode()[:255].decode(errors="ignore").encode()
+            dgram += key.encode() + bytes([len(encoded)]) + encoded
+        self.transport.sendto(dgram, addr)
