@@ -1800,6 +1800,43 @@ class TestMute:
         assert _gains(self._frames(client, b"audg")[-1]) == expected
 
 
+class TestSetdDisplayConfig:
+    """SETD 0xFE carries the display width, and the height if the player has one."""
+
+    @pytest.mark.parametrize(
+        ("payload", "width", "height", "disabled"),
+        [
+            (struct.pack("!BHHH", 0xFE, 640, 32, 0), 640, 32, False),
+            (struct.pack("!BHH", 0xFE, 320, 32), 320, 32, False),
+            (struct.pack("!BH", 0xFE, 320), 320, None, False),
+            (struct.pack("!BHH", 0xFE, 0, 0), None, None, True),
+        ],
+    )
+    def test_display_config_is_parsed(
+        self,
+        client: SlimClient,
+        payload: bytes,
+        width: int | None,
+        height: int | None,
+        disabled: bool,  # noqa: FBT001
+    ) -> None:
+        """Each reported dimension is stored as a number; a 0 disables the display."""
+        before = (client.display_control.width, client.display_control.height)
+        client._process_setd(payload)  # noqa: SLF001
+
+        assert client.display_control.width == (width or before[0])
+        assert client.display_control.height == (height or before[1])
+        assert isinstance(client.display_control.width, int)
+        assert client.display_control.disabled is disabled
+
+    def test_a_short_display_config_is_ignored(self, client: SlimClient) -> None:
+        """A display config without a full width changes nothing."""
+        before = (client.display_control.width, client.display_control.height)
+        client._process_setd(b"\xfe\x01")  # noqa: SLF001
+
+        assert (client.display_control.width, client.display_control.height) == before
+
+
 class TestSetdPlayerName:
     """SETD 0 carries the player name, with or without a NUL terminator."""
 
