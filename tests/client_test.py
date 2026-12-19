@@ -2,7 +2,9 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+import ipaddress
 import logging
+import socket
 import struct
 from types import SimpleNamespace
 from typing import Any, cast
@@ -445,6 +447,49 @@ class TestStopInvalidatesEnqueuedMedia:
 
         client.play_url.assert_not_called()
         assert client.state == PlayerState.STOPPED
+
+
+class TestPlayUrlResolvesFirst:
+    """play_url resolves the stream host without blocking, before it flushes."""
+
+    @pytest.mark.asyncio
+    async def test_a_hostname_is_resolved_on_the_event_loop(
+        self, live_client: SlimClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The host is looked up with the loop's resolver, not the blocking one."""
+        loop = asyncio.get_running_loop()
+        resolve = AsyncMock(return_value=[(0, 0, 0, "", ("10.0.0.5", 8095))])
+        monkeypatch.setattr(loop, "getaddrinfo", resolve)
+        monkeypatch.setattr(
+            "aioslimproto.client.socket.gethostbyname", Mock(side_effect=AssertionError)
+        )
+
+        await live_client.play_url("http://music.local:8095/track.mp3")
+
+        assert resolve.await_args.args[:2] == ("music.local", 8095)
+        strm = live_client._send_strm.call_args.kwargs  # noqa: SLF001
+        assert strm["command"] == b"s"
+        assert strm["server_ip"] == int(ipaddress.ip_address("10.0.0.5"))
+        assert b"Host: music.local:8095" in strm["httpreq"]
+
+    @pytest.mark.asyncio
+    async def test_a_host_that_does_not_resolve_leaves_the_player_alone(
+        self, live_client: SlimClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A failed lookup raises before the playing stream is flushed."""
+        playing = MediaDetails(url=_TRACK_URL)
+        live_client._current_media = playing  # noqa: SLF001
+        loop = asyncio.get_running_loop()
+        monkeypatch.setattr(
+            loop, "getaddrinfo", AsyncMock(side_effect=socket.gaierror("no host"))
+        )
+
+        with pytest.raises(socket.gaierror):
+            await live_client.play_url("http://gone.invalid/track.mp3")
+
+        live_client._send_strm.assert_not_awaited()  # noqa: SLF001
+        assert live_client.current_media is playing
+        assert live_client._buffering_media is None  # noqa: SLF001
 
 
 class TestStreamThresholds:

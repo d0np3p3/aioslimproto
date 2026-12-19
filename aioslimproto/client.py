@@ -18,7 +18,7 @@ import logging
 import socket
 import struct
 import time
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import parse_qsl, urlparse
 
 from .const import (
@@ -681,7 +681,7 @@ class SlimClient:
             output_threshold=self._next_media.output_threshold,
         )
 
-    async def play_url(  # noqa: PLR0915
+    async def play_url(
         self,
         url: str,
         mime_type: str | None = None,
@@ -719,28 +719,6 @@ class SlimClient:
         if not url.startswith("http"):
             raise UnsupportedContentType(f"Invalid URL: {url}")  # noqa: TRY003
 
-        send_flush = send_flush and not enqueue
-        if not enqueue or self._decoder_ready:
-            # a new stream replaces the current one: until its STMc, a reported
-            # end of stream is the current one's
-            self._stream_stmc = False
-        if send_flush:
-            self._output_idle = True
-            # flush buffers before playback of a new track
-            await self._send_strm(b"f", autostart=b"0")
-            await self._send_strm(b"q", flags=0)
-            # as in LMS, a flushed track is over: the new stream is current
-            self._current_media = None
-            self._next_media = None
-            # the flushed stream's position no longer applies; reset the elapsed
-            # baseline and ignore the flushed stream's trailing STMt heartbeats
-            # until the new stream starts (STMs), so we don't report the old
-            # position (e.g. right after a seek)
-            self._elapsed_milliseconds = 0
-            self._elapsed_seconds = 0
-            self._last_timestamp = time.time()
-            self._awaiting_stream_start = True
-
         media_details = MediaDetails(
             url=url,
             mime_type=mime_type,
@@ -763,7 +741,32 @@ class SlimClient:
             if self._state == PlayerState.PAUSED:
                 # a paused player only plays on when resumed
                 autostart = False
+        send_flush = send_flush and not enqueue
+        # resolve and check everything before the player is told anything, so a
+        # failure leaves it playing what it had
+        stream = await self._prepare_stream(url, mime_type)
+        # a new stream replaces the current one: until its STMc, a reported
+        # end of stream is the current one's
+        self._stream_stmc = False
+        if send_flush:
+            self._output_idle = True
+            # flush buffers before playback of a new track
+            await self._send_strm(b"f", autostart=b"0")
+            await self._send_strm(b"q", flags=0)
+            # as in LMS, a flushed track is over: the new stream is current
+            self._current_media = None
+            self._next_media = None
+            # the flushed stream's position no longer applies; reset the elapsed
+            # baseline and ignore the flushed stream's trailing STMt heartbeats
+            # until the new stream starts (STMs), so we don't report the old
+            # position (e.g. right after a seek)
+            self._elapsed_milliseconds = 0
+            self._elapsed_seconds = 0
+            self._last_timestamp = time.time()
+            self._awaiting_stream_start = True
+
         self._decoder_ready = False
+        media_details.url = stream.url
         self._buffering_media = media_details
         self.extra_data["playlist_timestamp"] = int(time.time())
         self.signal_update()
@@ -775,72 +778,24 @@ class SlimClient:
         if send_flush or self._state == PlayerState.STOPPED:
             self._state = PlayerState.BUFFERING
 
-        # extract host and port from uri
-        parsed_uri = urlparse(url)
-        scheme = parsed_uri.scheme
-        host = parsed_uri.hostname
-        port = parsed_uri.port
-        path = parsed_uri.path
-        if parsed_uri.query:
-            path += f"?{parsed_uri.query}"
-
-        ipaddr = socket.gethostbyname(host)
-
-        if port is None and scheme == "https":
-            port = 443
-        elif port is None:
-            port = 80
-
-        if scheme == "https" and not self._capabilities.get("CanHTTPS"):
-            # most stream urls are available on HTTP too, try to use that instead
-            self.logger.warning(
-                "HTTPS stream requested but player does not support HTTPS, "
-                "trying HTTP instead but playback may fail.",
-            )
-            self._buffering_media.url = url.replace("https", "http")
-            scheme = "http"
-            port = 80
-
-        if mime_type is None:
-            # try to get the audio format from file extension
-            for ext in (url[-3:], url.rsplit(".", maxsplit=1)[-1]):
-                mime = f"audio/{ext}"
-                if mime in CODEC_MAPPING:
-                    mime_type = mime
-                    break
-
-        codec_details = self._parse_codc(mime_type) if mime_type else b"?????"
-
-        if port not in (80, 443, "80", "443"):
-            host += f":{port}"
-        httpreq = (
-            b"GET %s HTTP/1.0\r\n"
-            b"Host: %s\r\n"
-            b"Connection: close\r\n"
-            b"Accept: */*\r\n"
-            b"Cache-Control: no-cache\r\n"
-            b"User-Agent: VLC/3.0.9 LibVLC/3.0.9\r\n"
-            b"Range: bytes=0-\r\n"
-            b"\r\n" % (path.encode(), host.encode())
-        )
         self._auto_play = autostart
         self._start_held = not autostart and self._state == PlayerState.PAUSED
         self._unconfirmed_streams += 1
         self._stream_stmc = False
         await self._send_strm(
             command=b"s",
-            codec_details=codec_details,
+            codec_details=stream.codec_details,
             # the player holds the body back until our cont, so the codc sent on
             # its RESP lands first (a codc re-opens the decoder, dropping its buffer)
             autostart=b"3" if autostart else b"2",
-            server_port=port,
-            server_ip=int(ipaddress.ip_address(ipaddr)),
+            server_port=stream.port,
+            server_ip=int(ipaddress.ip_address(stream.ip_address)),
             threshold=stream_threshold,
             output_threshold=output_threshold,
             trans_duration=transition_duration,
             trans_type=transition.value,
-            flags=0x20 if scheme == "https" else 0x00,
-            httpreq=httpreq,
+            flags=0x20 if stream.scheme == "https" else 0x00,
+            httpreq=stream.httpreq,
         )
 
     async def update_metadata(self, metadata: MediaMetadata) -> None:
@@ -1627,6 +1582,68 @@ class SlimClient:
             resolution = f"{display_width} x {display_height}"
             self.callback(self, EventType.PLAYER_DISPLAY_RESOLUTION, resolution)
 
+    async def _prepare_stream(self, url: str, mime_type: str | None) -> _StreamRequest:
+        """
+        Resolve the host of a stream URL and build what the strm command needs.
+
+        :param url: The (http) URL of the media.
+        :param mime_type: The mime type of the media, derived from the URL if None.
+        """
+        parsed_uri = urlparse(url)
+        scheme = parsed_uri.scheme
+        host = parsed_uri.hostname or ""
+        port = parsed_uri.port
+        path = parsed_uri.path
+        if parsed_uri.query:
+            path += f"?{parsed_uri.query}"
+
+        if port is None and scheme == "https":
+            port = 443
+        elif port is None:
+            port = 80
+
+        if scheme == "https" and not self._capabilities.get("CanHTTPS"):
+            # most stream urls are available on HTTP too, try to use that instead
+            self.logger.warning(
+                "HTTPS stream requested but player does not support HTTPS, "
+                "trying HTTP instead but playback may fail.",
+            )
+            url = url.replace("https", "http")
+            scheme = "http"
+            port = 80
+
+        try:
+            ip_address = str(ipaddress.IPv4Address(host))
+        except ValueError:
+            addresses = await asyncio.get_running_loop().getaddrinfo(
+                host, port, family=socket.AF_INET, type=socket.SOCK_STREAM
+            )
+            ip_address = str(addresses[0][4][0])
+
+        if mime_type is None:
+            # try to get the audio format from file extension
+            for ext in (url[-3:], url.rsplit(".", maxsplit=1)[-1]):
+                mime = f"audio/{ext}"
+                if mime in CODEC_MAPPING:
+                    mime_type = mime
+                    break
+
+        codec_details = self._parse_codc(mime_type) if mime_type else b"?????"
+
+        if port not in (80, 443):
+            host += f":{port}"
+        httpreq = (
+            b"GET %s HTTP/1.0\r\n"
+            b"Host: %s\r\n"
+            b"Connection: close\r\n"
+            b"Accept: */*\r\n"
+            b"Cache-Control: no-cache\r\n"
+            b"User-Agent: VLC/3.0.9 LibVLC/3.0.9\r\n"
+            b"Range: bytes=0-\r\n"
+            b"\r\n" % (path.encode(), host.encode())
+        )
+        return _StreamRequest(url, scheme, ip_address, port, codec_details, httpreq)
+
     def _parse_codc(self, content_type: str) -> bytes:
         """Parse CODEC details from mime/content type string."""
         if "wav" in content_type or "pcm" in content_type:
@@ -1694,3 +1711,14 @@ class SlimClient:
             b"audg",
             struct.pack("!LLBBLL", old_gain, old_gain, 1, 255, new_gain, new_gain),
         )
+
+
+class _StreamRequest(NamedTuple):
+    """What the strm command of a stream needs, resolved before it is sent."""
+
+    url: str
+    scheme: str
+    ip_address: str
+    port: int
+    codec_details: bytes
+    httpreq: bytes
