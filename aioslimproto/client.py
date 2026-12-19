@@ -618,7 +618,8 @@ class SlimClient:
 
     @property
     def alarm(self) -> dict[str, Any] | None:
-        """Return a copy of the configured alarm, or None if unset."""
+        """Return a copy of the configured alarm, or None if unset or over."""
+        self._drop_alarm_that_is_over()
         return None if self._alarm is None else dict(self._alarm)
 
     def restore_alarm(self, alarm: dict[str, Any] | None) -> None:
@@ -627,6 +628,7 @@ class SlimClient:
 
     def alarm_fields(self) -> dict[str, Any]:
         """Return the alarm fields for the player status document."""
+        self._drop_alarm_that_is_over()
         if self._alarm is None:
             return {
                 "alarm_state": "none",
@@ -1626,6 +1628,19 @@ class SlimClient:
             # Trigger an event callback for "PLAYER_DISPLAY_RESOLUTION"
             resolution = f"{display_width} x {display_height}"
             self.callback(self, EventType.PLAYER_DISPLAY_RESOLUTION, resolution)
+
+    def _drop_alarm_that_is_over(self) -> None:
+        """Forget a one-shot alarm once it can no longer ring or snooze."""
+        alarm = self._alarm
+        if alarm is None or alarm["alarm_repeat"]:
+            return
+        # the player silences it after its timeout (LMS default 3600 for none),
+        # a snooze pressed at the end can push that back once more
+        ring_window = (alarm["alarm_timeout_seconds"] or 3600) + alarm[
+            "alarm_snooze_seconds"
+        ]
+        if time.time() > alarm["alarm_next"] + ring_window:
+            self._alarm = None
 
     def _parse_codc(self, content_type: str) -> bytes:
         """Parse CODEC details from mime/content type string."""
