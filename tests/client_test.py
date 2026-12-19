@@ -2439,7 +2439,7 @@ class TestPlayerFormats:
         await self._connect(client, 10, b"MaxSampleRate=44100,mp3")
 
         assert client.supported_codecs == ["mp3"]
-        assert int(client.max_sample_rate) == 44100
+        assert client.max_sample_rate == 44100
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2471,7 +2471,16 @@ class TestPlayerFormats:
         await self._connect(client, device_id, capabilities)
 
         assert client.supported_codecs == codecs
-        assert int(client.max_sample_rate) == max_sample_rate
+        assert client.max_sample_rate == max_sample_rate
+
+    @pytest.mark.asyncio
+    async def test_an_unreadable_max_sample_rate_keeps_the_known_one(
+        self, client: SlimClient
+    ) -> None:
+        """A MaxSampleRate that is no number keeps the one known for the model."""
+        await self._connect(client, 10, b"MaxSampleRate=high,mp3")
+
+        assert client.max_sample_rate == 48000
 
     @pytest.mark.asyncio
     async def test_unknown_device_gets_the_generic_fallback(

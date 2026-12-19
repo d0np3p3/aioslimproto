@@ -254,10 +254,12 @@ class SlimClient:
     @property
     def max_sample_rate(self) -> int:
         """Return max sample rate supported by the player."""
-        return self._capabilities.get(
-            "MaxSampleRate",
-            DEVICE_TYPE_MAX_SAMPLE_RATE.get(self._device_type, FALLBACK_SAMPLE_RATE),
-        )
+        known = DEVICE_TYPE_MAX_SAMPLE_RATE.get(self._device_type, FALLBACK_SAMPLE_RATE)
+        # the HELO capabilities are text: a player reports "MaxSampleRate=192000"
+        try:
+            return int(self._capabilities.get("MaxSampleRate", known))
+        except ValueError:
+            return known
 
     @property
     def supported_codecs(self) -> list[str]:
