@@ -2545,19 +2545,27 @@ def _brightness_levels(client: SlimClient) -> list[int]:
 
 
 class TestDisplayBrightness:
-    """A powered player's display is set to the brightest level it supports."""
+    """A display's brightness levels are sent as LMS sends them."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("device_type", "expected"),
-        [("boom", 5), ("squeezebox2", 4), ("transporter", 4)],
+        ("device_type", "powered", "expected"),
+        [
+            ("boom", True, 5),
+            ("boom", False, 1),
+            # Classic and Transporter: level 4 is sent as 4, level 1 as 0
+            ("squeezebox2", True, 4),
+            ("squeezebox2", False, 0),
+            ("transporter", True, 4),
+            ("transporter", False, 0),
+        ],
     )
-    async def test_powered_display_is_at_full_brightness(
-        self, client: SlimClient, device_type: str, expected: int
+    async def test_brightness_follows_power(
+        self, client: SlimClient, device_type: str, *, powered: bool, expected: int
     ) -> None:
-        """The Boom goes up to level 5, the other displays to level 4."""
+        """Full brightness when powered, dimmed when not."""
         client._device_type = device_type  # noqa: SLF001
-        client._powered = True  # noqa: SLF001
+        client._powered = powered  # noqa: SLF001
         client.send_frame = AsyncMock()
 
         await client._render_display()  # noqa: SLF001
@@ -2565,27 +2573,25 @@ class TestDisplayBrightness:
         assert _brightness_levels(client) == [expected]
 
     @pytest.mark.asyncio
-    async def test_powered_off_display_is_dimmed(self, client: SlimClient) -> None:
-        """A powered-off Boom is dimmed to level 1, like the other displays."""
-        client._device_type = "boom"  # noqa: SLF001
-        client._powered = False  # noqa: SLF001
-        client.send_frame = AsyncMock()
-
-        await client._render_display()  # noqa: SLF001
-
-        assert _brightness_levels(client) == [1]
-
-    @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("device_type", "expected"), [("boom", 5), ("squeezebox2", 4)]
+        ("device_type", "level", "expected"),
+        [
+            ("boom", 9, 5),
+            ("squeezebox2", 9, 4),
+            ("boom", 0, 0),
+            # the Classic's level 0 turns its display off
+            ("squeezebox2", 0, 0xFFFF),
+            ("squeezebox2", 2, 1),
+            ("squeezebox2", 3, 3),
+        ],
     )
-    async def test_brightness_is_capped_per_device(
-        self, client: SlimClient, device_type: str, expected: int
+    async def test_level_is_sent_as_lms_does(
+        self, client: SlimClient, device_type: str, level: int, expected: int
     ) -> None:
-        """A level above what the display supports is sent as its brightest level."""
+        """Levels are capped per display, a Classic's are mapped like LMS maps them."""
         client._device_type = device_type  # noqa: SLF001
         client.send_frame = AsyncMock()
 
-        await client.display_control.set_brightness(9)
+        await client.display_control.set_brightness(level)
 
         assert _brightness_levels(client) == [expected]

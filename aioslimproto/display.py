@@ -29,6 +29,11 @@ from .visualisation import (
 if TYPE_CHECKING:
     from .client import SlimClient
 
+# The grfb value for each brightness level of a Squeezebox2/3 (Classic) or Transporter
+# display; level 0 turns it off (LMS: Slim::Display::Squeezebox2::brightnessMap).
+SQUEEZEBOX2_BRIGHTNESS_CODES = (0xFFFF, 0, 1, 3, 4)
+SQUEEZEBOX2_DISPLAY_TYPES = frozenset({"squeezebox2", "transporter"})
+
 FONTDIR = os.path.join(os.path.dirname(__file__), "font")  # noqa: PTH120, PTH118
 AVAILABLE_FONTS = [f[: -len(".ttf")] for f in os.listdir(FONTDIR) if f.endswith(".ttf")]  # noqa: PTH208
 
@@ -197,12 +202,18 @@ class SlimProtoDisplay:
         return 4
 
     async def set_brightness(self, brightness: int) -> None:
-        """Set brightness of display."""
+        """
+        Set brightness of display.
+
+        :param brightness: A level from 0 (dark) to max_brightness.
+        """
         brightness = max(brightness, 0)
         brightness = min(brightness, self.max_brightness)
         if self.last_brightness == brightness:
             return
-        await self.player.send_frame(b"grfb", struct.pack("!H", brightness))
+        await self.player.send_frame(
+            b"grfb", struct.pack("!H", self._brightness_code(brightness))
+        )
         self.last_brightness = brightness
 
     async def set_visualization(self, show: bool = True) -> None:
@@ -231,3 +242,9 @@ class SlimProtoDisplay:
         else:
             # disable visualization
             await self.player.send_frame(b"visu", NoVisualisation().pack())
+
+    def _brightness_code(self, brightness: int) -> int:
+        """Return the value a grfb frame carries for a brightness level."""
+        if self.player.device_type in SQUEEZEBOX2_DISPLAY_TYPES:
+            return SQUEEZEBOX2_BRIGHTNESS_CODES[brightness]
+        return brightness
