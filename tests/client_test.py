@@ -2532,3 +2532,60 @@ class TestReceiverLed:
 
         assert client.device_type == "receiver"
         assert _led_colors(client) == [0x000000]
+
+
+def _brightness_levels(client: SlimClient) -> list[int]:
+    """Return the levels of the grfb frames sent, in order."""
+    send_frame = cast("AsyncMock", client.send_frame)
+    return [
+        struct.unpack("!H", frame.args[1])[0]
+        for frame in send_frame.await_args_list
+        if frame.args[0] == b"grfb"
+    ]
+
+
+class TestDisplayBrightness:
+    """A powered player's display is set to the brightest level it supports."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("device_type", "expected"),
+        [("boom", 5), ("squeezebox2", 4), ("transporter", 4)],
+    )
+    async def test_powered_display_is_at_full_brightness(
+        self, client: SlimClient, device_type: str, expected: int
+    ) -> None:
+        """The Boom goes up to level 5, the other displays to level 4."""
+        client._device_type = device_type  # noqa: SLF001
+        client._powered = True  # noqa: SLF001
+        client.send_frame = AsyncMock()
+
+        await client._render_display()  # noqa: SLF001
+
+        assert _brightness_levels(client) == [expected]
+
+    @pytest.mark.asyncio
+    async def test_powered_off_display_is_dimmed(self, client: SlimClient) -> None:
+        """A powered-off Boom is dimmed to level 1, like the other displays."""
+        client._device_type = "boom"  # noqa: SLF001
+        client._powered = False  # noqa: SLF001
+        client.send_frame = AsyncMock()
+
+        await client._render_display()  # noqa: SLF001
+
+        assert _brightness_levels(client) == [1]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("device_type", "expected"), [("boom", 5), ("squeezebox2", 4)]
+    )
+    async def test_brightness_is_capped_per_device(
+        self, client: SlimClient, device_type: str, expected: int
+    ) -> None:
+        """A level above what the display supports is sent as its brightest level."""
+        client._device_type = device_type  # noqa: SLF001
+        client.send_frame = AsyncMock()
+
+        await client.display_control.set_brightness(9)
+
+        assert _brightness_levels(client) == [expected]
