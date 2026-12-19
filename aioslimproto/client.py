@@ -966,7 +966,9 @@ class SlimClient:
         if self.display_control.disabled:
             return
         # set display brightness based on power state
-        await self.display_control.set_brightness(4 if self.powered else 1)
+        await self.display_control.set_brightness(
+            self.display_control.max_brightness if self.powered else 1
+        )
 
         # set the visualization on playback start/stop
         if action == "playback_start":

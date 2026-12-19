@@ -187,10 +187,19 @@ class SlimProtoDisplay:
         data = await asyncio.get_running_loop().run_in_executor(None, pack)
         await self.player.send_frame(b"grfe", data)
 
+    @property
+    def max_brightness(self) -> int:
+        """Return the brightest level this player's display supports."""
+        # The Boom's VFD has one more manual level than the Squeezebox2 family
+        # (LMS: Slim::Display::Boom::brightnessMap).
+        if self.player.device_type == "boom":
+            return 5
+        return 4
+
     async def set_brightness(self, brightness: int) -> None:
         """Set brightness of display."""
         brightness = max(brightness, 0)
-        brightness = min(brightness, 4)
+        brightness = min(brightness, self.max_brightness)
         if self.last_brightness == brightness:
             return
         await self.player.send_frame(b"grfb", struct.pack("!H", brightness))
