@@ -68,6 +68,10 @@ class SlimProtoDisplay:
     disabled: bool = False
     height: int = 32
     last_brightness: int = -1
+    # Sensitivity (1-20) and lowest level (1-7) of a Boom's automatic brightness,
+    # LMS's defaults for its sensAutoBrightness and minAutoBrightness player settings.
+    auto_brightness_sensitivity: int = 10
+    auto_brightness_minimum: int = 2
     last_line_one: str = ""
     last_line_two: str = ""
     last_fullscreen_line: str = ""
@@ -189,20 +193,53 @@ class SlimProtoDisplay:
 
     @property
     def max_brightness(self) -> int:
-        """Return the brightest level this player's display supports."""
+        """Return the brightest fixed level this player's display supports."""
         # The Boom's VFD has one more manual level than the Squeezebox2 family
         # (LMS: Slim::Display::Boom::brightnessMap).
         if self.player.device_type == "boom":
             return 5
         return 4
 
+    @property
+    def automatic_brightness(self) -> int | None:
+        """
+        Return the level that lets the display follow the room light.
+
+        Only the Boom has a light sensor; for other players this is None.
+        """
+        if self.player.device_type == "boom":
+            return self.max_brightness + 1
+        return None
+
+    @property
+    def power_on_brightness(self) -> int:
+        """Return the level a powered player's display is set to."""
+        if self.automatic_brightness is not None:
+            return self.automatic_brightness
+        return self.max_brightness
+
+    @property
+    def power_off_brightness(self) -> int:
+        """Return the level a powered-off player's display is set to."""
+        if self.automatic_brightness is not None:
+            return self.automatic_brightness
+        return 1
+
     async def set_brightness(self, brightness: int) -> None:
-        """Set brightness of display."""
-        brightness = max(brightness, 0)
-        brightness = min(brightness, self.max_brightness)
+        """
+        Set brightness of display.
+
+        :param brightness: A level from 0 (dark) to max_brightness, or
+            automatic_brightness on a player with a light sensor.
+        """
+        if brightness != self.automatic_brightness:
+            brightness = max(brightness, 0)
+            brightness = min(brightness, self.max_brightness)
         if self.last_brightness == brightness:
             return
-        await self.player.send_frame(b"grfb", struct.pack("!H", brightness))
+        await self.player.send_frame(
+            b"grfb", struct.pack("!H", self._brightness_code(brightness))
+        )
         self.last_brightness = brightness
 
     async def set_visualization(self, show: bool = True) -> None:
@@ -231,3 +268,13 @@ class SlimProtoDisplay:
         else:
             # disable visualization
             await self.player.send_frame(b"visu", NoVisualisation().pack())
+
+    def _brightness_code(self, brightness: int) -> int:
+        """Return the value a grfb frame carries for a brightness level."""
+        if brightness != self.automatic_brightness:
+            return brightness
+        # The Boom divides its light sensor reading by the upper byte and adds
+        # the lower byte (LMS: Slim::Display::Boom::brightnessMap).
+        sensitivity = min(max(self.auto_brightness_sensitivity, 1), 20)
+        minimum = min(max(self.auto_brightness_minimum, 1), 7)
+        return ((21 - sensitivity) << 8) + minimum

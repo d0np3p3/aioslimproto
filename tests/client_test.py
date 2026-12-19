@@ -2545,35 +2545,31 @@ def _brightness_levels(client: SlimClient) -> list[int]:
 
 
 class TestDisplayBrightness:
-    """A powered player's display is set to the brightest level it supports."""
+    """A player's display brightness follows its power state, as with LMS."""
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        ("device_type", "expected"),
-        [("boom", 5), ("squeezebox2", 4), ("transporter", 4)],
+        ("device_type", "powered", "expected"),
+        [
+            ("squeezebox2", True, 4),
+            ("squeezebox2", False, 1),
+            ("transporter", True, 4),
+            # automatic: sensor reading / 11 + 2
+            ("boom", True, 0x0B02),
+            ("boom", False, 0x0B02),
+        ],
     )
-    async def test_powered_display_is_at_full_brightness(
-        self, client: SlimClient, device_type: str, expected: int
+    async def test_brightness_follows_power(
+        self, client: SlimClient, device_type: str, *, powered: bool, expected: int
     ) -> None:
-        """The Boom goes up to level 5, the other displays to level 4."""
+        """Full and dimmed brightness, the Boom follows the room light either way."""
         client._device_type = device_type  # noqa: SLF001
-        client._powered = True  # noqa: SLF001
+        client._powered = powered  # noqa: SLF001
         client.send_frame = AsyncMock()
 
         await client._render_display()  # noqa: SLF001
 
         assert _brightness_levels(client) == [expected]
-
-    @pytest.mark.asyncio
-    async def test_powered_off_display_is_dimmed(self, client: SlimClient) -> None:
-        """A powered-off Boom is dimmed to level 1, like the other displays."""
-        client._device_type = "boom"  # noqa: SLF001
-        client._powered = False  # noqa: SLF001
-        client.send_frame = AsyncMock()
-
-        await client._render_display()  # noqa: SLF001
-
-        assert _brightness_levels(client) == [1]
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
@@ -2589,3 +2585,22 @@ class TestDisplayBrightness:
         await client.display_control.set_brightness(9)
 
         assert _brightness_levels(client) == [expected]
+
+    @pytest.mark.asyncio
+    async def test_automatic_brightness_settings(self, client: SlimClient) -> None:
+        """Sensitivity and lowest level set the Boom's automatic brightness."""
+        client._device_type = "boom"  # noqa: SLF001
+        client.send_frame = AsyncMock()
+        display = client.display_control
+        display.auto_brightness_sensitivity = 20
+        display.auto_brightness_minimum = 7
+
+        await display.set_brightness(6)
+
+        assert _brightness_levels(client) == [0x0107]
+
+    def test_only_the_boom_has_automatic_brightness(self, client: SlimClient) -> None:
+        """Players without a light sensor have no automatic level."""
+        client._device_type = "squeezebox2"  # noqa: SLF001
+
+        assert client.display_control.automatic_brightness is None
