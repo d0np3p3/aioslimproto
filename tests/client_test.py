@@ -573,6 +573,28 @@ class TestCodcSampleRate:
         ]
 
 
+class TestCodcPcmParameters:
+    """The PCM parameters of a content type reach the codc, however they are written."""
+
+    @pytest.mark.parametrize(
+        ("content_type", "codc"),
+        [
+            ("audio/pcm;rate=48000;bitrate=24;channels=1", b"p2411"),
+            ("audio/pcm; rate=48000; bitrate=24; channels=1", b"p2411"),
+            ("audio/wav; Rate=96000", b"p1921"),
+            ("audio/wav", b"p1321"),
+            # what the protocol has no code for is left to the player to detect
+            ("audio/pcm;rate=44000", b"p1?21"),
+            ("audio/pcm;rate=fast;bitrate=12;channels=6", b"p???1"),
+        ],
+    )
+    def test_parameters_are_parsed(
+        self, client: SlimClient, content_type: str, codc: bytes
+    ) -> None:
+        """Spaces and case do not matter; unknown values become "?"."""
+        assert client._parse_codc(content_type) == codc  # noqa: SLF001
+
+
 class TestStaleRespIsIgnored:
     """A RESP of a stream the player already dropped must not reach the new stream."""
 

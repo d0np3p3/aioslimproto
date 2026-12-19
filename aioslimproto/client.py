@@ -1632,28 +1632,17 @@ class SlimClient:
         if "wav" in content_type or "pcm" in content_type:
             # wave header may contain info about sample rate etc
             # https://www.dialogic.com/webhelp/CSP1010/VXML1.1CI/WebHelp/standards_defaults%20-%20MIME%20Type%20Mapping.htm
-            params = (
-                dict(parse_qsl(content_type.replace(";", "&")))
-                if ";" in content_type
-                else {}
-            )
-            sample_rate = int(params.get("rate", 44100))
-            sample_size = int(params.get("bitrate", 16))
-            channels = int(params.get("channels", 2))
-            codc_msg = (
-                b"p"
-                + PCM_SAMPLE_SIZE[sample_size]
-                + PCM_SAMPLE_RATE[sample_rate]
-                + str(channels).encode()
-                + b"1"  # endianness
-            )
+            params = {
+                key.strip().lower(): value.strip()
+                for key, value in parse_qsl(content_type.replace(";", "&"))
+            }
             codc_msg = struct.pack(
                 "ccccc",
                 b"p",
-                PCM_SAMPLE_SIZE[sample_size],
-                PCM_SAMPLE_RATE[sample_rate],
-                str(channels).encode(),
-                b"1",
+                self._pcm_code(params, "bitrate", 16, PCM_SAMPLE_SIZE),
+                self._pcm_code(params, "rate", 44100, PCM_SAMPLE_RATE),
+                self._pcm_code(params, "channels", 2, {1: b"1", 2: b"2"}),
+                b"1",  # endianness
             )
         elif content_type not in CODEC_MAPPING:
             # use m as default/fallback
@@ -1677,6 +1666,26 @@ class SlimClient:
             else:
                 codc_msg = FORMAT_BYTE[codec] + b"????"
         return codc_msg
+
+    def _pcm_code(
+        self, params: dict[str, str], name: str, default: int, codes: dict[int, bytes]
+    ) -> bytes:
+        """
+        Return the codc code of one PCM parameter, or "?" when the player has none.
+
+        :param params: The parameters of the content type.
+        :param name: The parameter to look up.
+        :param default: The value used when the content type does not name one.
+        :param codes: The codc code of each value the protocol knows.
+        """
+        value = params.get(name, str(default))
+        try:
+            return codes[int(value)]
+        except (KeyError, ValueError):
+            self.logger.warning(
+                "Unsupported PCM %s %s, letting the player detect it", name, value
+            )
+            return b"?"
 
     async def _send_power(self, powered: bool) -> None:
         """Send a power state to the player."""
