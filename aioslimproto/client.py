@@ -1560,16 +1560,18 @@ class SlimClient:
             self.logger = logging.getLogger(__name__).getChild(self._device_name)
         if data_id == 0xFE:
             # received display config (squeezebox2/squeezebox32)
-            display_height = 0
-            if len(data) == 7:
-                display_width, display_height, _led_config = struct.unpack(
-                    "!HHH",
-                    data[1:],
+            # width, then height and LED config for a player that reports them
+            payload = data[1:7]
+            fields = [
+                value
+                for (value,) in struct.iter_unpack(
+                    "!H", payload[: len(payload) // 2 * 2]
                 )
-            elif len(data) == 5:
-                display_width, display_height = struct.unpack("!HH", data[1:])
-            else:
-                display_width = struct.unpack("!H", data[1:])
+            ]
+            if not fields:
+                return
+            display_width = fields[0]
+            display_height = fields[1] if len(fields) > 1 else None
             if display_width:
                 self.display_control.width = display_width
             if display_height:
@@ -1586,7 +1588,7 @@ class SlimClient:
                 # Update the display width
 
             # Trigger an event callback for "PLAYER_DISPLAY_RESOLUTION"
-            resolution = f"{display_width} x {display_height}"
+            resolution = f"{display_width} x {self.display_control.height}"
             self.callback(self, EventType.PLAYER_DISPLAY_RESOLUTION, resolution)
 
     async def _prepare_stream(self, url: str, mime_type: str | None) -> _StreamRequest:
