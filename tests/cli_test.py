@@ -1740,6 +1740,35 @@ class TestDeviceAlarm:
         assert second.alarm_fields()["alarm_state"] == "none"
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(("repeat", "state"), [(False, "none"), (True, "set")])
+    async def test_a_one_shot_alarm_is_over_after_its_ring_window(
+        self, monkeypatch: pytest.MonkeyPatch, *, repeat: bool, state: str
+    ) -> None:
+        """A past one-shot alarm is none, also when restored; a repeating one stays."""
+        client = self._client()
+        now = time.time()
+        client.set_alarm(
+            next_at=int(now) + 60,
+            repeat=repeat,
+            snooze_seconds=540,
+            timeout_seconds=3600,
+        )
+        remembered = client.alarm
+
+        # still ringing or snoozed: the player keeps it
+        monkeypatch.setattr("aioslimproto.client.time.time", lambda: now + 3600)
+        assert client.alarm_fields()["alarm_state"] == "set"
+
+        monkeypatch.setattr("aioslimproto.client.time.time", lambda: now + 86400)
+        assert client.alarm_fields()["alarm_state"] == state
+        assert (client.alarm is None) is not repeat
+
+        # a player that was offline over its alarm does not get it back
+        returning = self._client()
+        returning.restore_alarm(remembered)
+        assert returning.alarm_fields()["alarm_state"] == state
+
+    @pytest.mark.asyncio
     async def test_no_alarm_is_reported_as_none(self) -> None:
         """Without an alarm both answers say so, and carry the snooze values."""
         client = self._client()
