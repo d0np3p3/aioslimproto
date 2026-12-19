@@ -29,6 +29,11 @@ from .visualisation import (
 if TYPE_CHECKING:
     from .client import SlimClient
 
+# The grfb value for each brightness level of a Squeezebox2/3 (Classic) or Transporter
+# display; level 0 turns it off (LMS: Slim::Display::Squeezebox2::brightnessMap).
+SQUEEZEBOX2_BRIGHTNESS_CODES = (0xFFFF, 0, 1, 3, 4)
+SQUEEZEBOX2_DISPLAY_TYPES = frozenset({"squeezebox2", "transporter"})
+
 FONTDIR = os.path.join(os.path.dirname(__file__), "font")  # noqa: PTH120, PTH118
 AVAILABLE_FONTS = [f[: -len(".ttf")] for f in os.listdir(FONTDIR) if f.endswith(".ttf")]  # noqa: PTH208
 
@@ -271,6 +276,8 @@ class SlimProtoDisplay:
 
     def _brightness_code(self, brightness: int) -> int:
         """Return the value a grfb frame carries for a brightness level."""
+        if self.player.device_type in SQUEEZEBOX2_DISPLAY_TYPES:
+            return SQUEEZEBOX2_BRIGHTNESS_CODES[brightness]
         if brightness != self.automatic_brightness:
             return brightness
         # The Boom divides its light sensor reading by the upper byte and adds
