@@ -86,7 +86,9 @@ class SlimCLICommand:
     command: str
     args: list[SlimCLIScalar]
     kwargs: dict[str, SlimCLIScalar]
-    # the Accept-Language the controller sent (SqueezePlay: its locale, lowercase, as "de"), "" when unknown
+    # the IP address the command was sent from, None when it is not known
+    sender_address: str | None = None
+    # the Accept-Language of the controller (SqueezePlay: its locale, lowercase, as "de"), "" when unknown
     language: str = ""
 
 
@@ -300,6 +302,8 @@ class SlimProtoCLI:
         # https://raw.githubusercontent.com/Logitech/slimserver/public/7.8/HTML/EN/html/docs/cli-api.html
         # https://github.com/elParaguayo/LMS-CLI-Documentation/blob/master/LMS-CLI.md
         self.logger.debug("Client connected on Telnet CLI")
+        peername = writer.get_extra_info("peername")
+        sender_address = peername[0] if peername else None
         try:
             while True:
                 raw_request = await reader.readline()
@@ -325,6 +329,7 @@ class SlimProtoCLI:
                     command=command,
                     args=args,
                     kwargs=kwargs,
+                    sender_address=sender_address,
                 )
                 self.logger.debug(
                     "Handling CLI-request (player: %s command: %s - args: %s - kwargs: %s)",
@@ -446,7 +451,9 @@ class SlimProtoCLI:
         command_msg: CommandMessage = await request.json()
         self.logger.debug("Received request: %s", command_msg)
         cmd_result = await self._handle_command(
-            command_msg["params"], language=request.headers.get("Accept-Language", "")
+            command_msg["params"],
+            request.remote,
+            request.headers.get("Accept-Language", ""),
         )
         if cmd_result is None:
             result: CommandErrorMessage = {
@@ -462,13 +469,17 @@ class SlimProtoCLI:
         return web.json_response(result)
 
     def _process_cometd_messages(
-        self, json_msg: list[dict[str, Any]], language: str = ""
+        self,
+        json_msg: list[dict[str, Any]],
+        sender_address: str | None = None,
+        language: str = "",
     ) -> tuple[CometDClient | None, list[dict[str, Any]], str | None]:
         """
         Return the client to stream to (None if final), replies, connection type.
 
         :param json_msg: The CometD messages of one request.
-        :param language: The Accept-Language of that request, "" when it had none.
+        :param sender_address: The IP address the request was sent from, if known.
+        :param language: The Accept-Language of the request, "" when it had none.
         """
         logger = self.logger.getChild("cometd")
         # ruff: noqa: PLR0915
@@ -671,7 +682,9 @@ class SlimProtoCLI:
                     cometd_msg
                 )
                 # Return one-off result now, rest is handled by the subscription logic
-                self._handle_cometd_client_request(cometd_client, cometd_msg)
+                self._handle_cometd_client_request(
+                    cometd_client, cometd_msg, sender_address
+                )
 
             elif channel == "/slim/unsubscribe":
                 # ruff: noqa: E501, ERA001
@@ -713,7 +726,9 @@ class SlimProtoCLI:
                     logger.debug(
                         "Not sending response to request, caller does not want it",
                     )
-                    self._handle_cometd_client_request(cometd_client, cometd_msg)
+                    self._handle_cometd_client_request(
+                        cometd_client, cometd_msg, sender_address
+                    )
                 else:
                     # This response is optional, but we do it anyway
                     response.append(
@@ -724,7 +739,9 @@ class SlimProtoCLI:
                             "successful": True,
                         },
                     )
-                    self._handle_cometd_client_request(cometd_client, cometd_msg)
+                    self._handle_cometd_client_request(
+                        cometd_client, cometd_msg, sender_address
+                    )
             else:
                 logger.warning("Unhandled channel %s", channel)
                 # always reply with the (default) response to every message
@@ -749,7 +766,7 @@ class SlimProtoCLI:
         """
         json_msg: list[dict[str, Any]] = await request.json()
         cometd_client, response, connection_type = self._process_cometd_messages(
-            json_msg, request.headers.get("Accept-Language", "")
+            json_msg, request.remote, request.headers.get("Accept-Language", "")
         )
         if cometd_client is None:
             return web.json_response(response)
@@ -806,7 +823,9 @@ class SlimProtoCLI:
         # aiohttp dispatches a pipelined request only after this handler returns, so
         # read them ourselves and answer on the open stream, like LMS does.
         parser = _PipelinedCometDParser(
-            on_request=partial(self._handle_pipelined_cometd_request, cometd_client),
+            on_request=partial(
+                self._handle_pipelined_cometd_request, cometd_client, request.remote
+            ),
             on_close=streamer.cancel,
         )
         request.protocol.set_parser(cast("Any", parser))
@@ -829,11 +848,16 @@ class SlimProtoCLI:
         self,
         client: CometDClient,
         cometd_request: dict[str, Any],
+        sender_address: str | None = None,
     ) -> None:
         """
         Handle CometD request on the json CLI.
 
         https://github.com/Logitech/slimserver/blob/public/8.4/Slim/Web/Cometd.pm
+
+        :param client: The CometD client that gets the answer.
+        :param cometd_request: The request, or the subscription that is run again.
+        :param sender_address: The IP address the request was sent from, if known.
         """
         # taken now, as the next request of the client may change it before the command runs
         language = client.language
@@ -841,7 +865,7 @@ class SlimProtoCLI:
         async def _handle() -> None:
             try:
                 result = await self._handle_command(
-                    cometd_request["data"]["request"], language=language
+                    cometd_request["data"]["request"], sender_address, language
                 )
                 if not cometd_request.get("id"):
                     return
@@ -866,12 +890,16 @@ class SlimProtoCLI:
         asyncio.create_task(_handle())
 
     async def _handle_command(
-        self, params: tuple[str, list[SlimCLIScalar]], language: str = ""
+        self,
+        params: tuple[str, list[SlimCLIScalar]],
+        sender_address: str | None = None,
+        language: str = "",
     ) -> Any:
         """
         Handle a JSON-RPC or CometD command.
 
         :param params: The player id and the command with its arguments.
+        :param sender_address: The IP address the command was sent from, if known.
         :param language: The Accept-Language of the controller that sent it.
         """
         # Slim request handler
@@ -885,6 +913,7 @@ class SlimProtoCLI:
             command=command,
             args=args,
             kwargs=kwargs,
+            sender_address=sender_address,
             language=language,
         )
         if (
@@ -976,15 +1005,10 @@ class SlimProtoCLI:
             "player_is_upgrading": 0,
             "power": int(player.powered),
             "signalstrength": 0,
-            # Only send waitingToPlay while nothing is playing yet (as 1: the client treats 0
-            # as true). When the next track of a gapless handoff is requested the state is
-            # buffering, but the current track keeps playing out of the player's buffer, and
-            # a client that sees the flag stops moving its progress bar until the next track
-            # starts.
+            # Only send waitingToPlay during buffering (as 1: the client treats 0 as true)
             **(
                 {"waitingToPlay": 1}
                 if player.state in (PlayerState.BUFFERING, PlayerState.BUFFER_READY)
-                and (player.awaiting_stream_start or not player.current_media)
                 else {}
             ),
         }
@@ -1043,8 +1067,6 @@ class SlimProtoCLI:
                 preset_loop.append(0)
             result = {
                 **result,
-                # last, so the alarm the player keeps for itself is what the applet reads
-                **player.alarm_fields(),
                 "count": len(playlist_items),
                 "offset": offset,
                 "base": {
@@ -1604,11 +1626,22 @@ class SlimProtoCLI:
                 return
 
     def _handle_pipelined_cometd_request(
-        self, client: CometDClient, body: bytes, language: str = ""
+        self,
+        client: CometDClient,
+        sender_address: str | None,
+        body: bytes,
+        language: str = "",
     ) -> None:
-        """Queue the replies to a request sent on the client's open stream."""
+        """
+        Queue the replies to a request sent on the client's open stream.
+
+        :param client: The CometD client the stream belongs to.
+        :param sender_address: The IP address the stream was opened from, if known.
+        :param body: The request as it came in on the stream.
+        :param language: The Accept-Language of the request, "" when it had none.
+        """
         _, response, _ = self._process_cometd_messages(
-            json.loads(body), language=language
+            json.loads(body), sender_address, language
         )
         for msg in response:
             with suppress(asyncio.QueueFull):
@@ -1780,7 +1813,7 @@ class _PipelinedCometDParser:
         self._buffer = b""
 
     def feed_data(self, data: bytes) -> tuple[bool, bytes]:
-        """Hand each complete request body over; True closes the connection."""
+        """Hand each complete request body and its Accept-Language over; True closes the connection."""
         self._buffer += data
         while (head_end := self._buffer.find(b"\r\n\r\n")) != -1:
             head = self._buffer[:head_end]

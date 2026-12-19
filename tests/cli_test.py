@@ -7,7 +7,7 @@ import logging
 import time
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote
 
 import aiohttp
@@ -22,7 +22,7 @@ from aioslimproto.cli import (
     playlist_item_from_media_details,
 )
 from aioslimproto.client import SlimClient
-from aioslimproto.models import EventType, MediaDetails, PlayerState
+from aioslimproto.models import EventType, MediaDetails, PlayerState, SlimEvent
 from aioslimproto.server import SlimServer
 
 
@@ -33,6 +33,7 @@ def writer() -> Mock:
     result.drain = AsyncMock()
     result.is_closing.return_value = False
     result.wait_closed = AsyncMock()
+    result.get_extra_info.return_value = ("192.0.2.10", 50000)
     return result
 
 
@@ -85,7 +86,6 @@ def dummy_player() -> SlimClient:
             volume_level=50,
             volume_set=AsyncMock(),
             muted=False,
-            awaiting_stream_start=False,
             mute=AsyncMock(),
             alarm_fields=lambda: {
                 "alarm_state": "none",
@@ -831,6 +831,175 @@ class TestCommandHandler:
 
         assert response == encode_response("a5:41:d2:cd:cd:05", "mixer", "volume", "50")
 
+    @pytest.mark.asyncio
+    async def test_legacy_cli_command_carries_its_sender(
+        self, writer: Mock, dummy_server: SlimServer
+    ) -> None:
+        """Should tell the handler which address a legacy CLI command came from."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+
+        await send_cli_command(cli, writer, "a5:41:d2:cd:cd:05 mixer volume 30")
+
+        assert handler.call_args.args[0].sender_address == "192.0.2.10"
+
+    @pytest.mark.asyncio
+    async def test_jsonrpc_command_carries_its_sender(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Should tell the handler which address a JSON-RPC command came from."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        message = {
+            "id": 1,
+            "method": "slim.request",
+            "params": ["a5:41:d2:cd:cd:05", ["mixer", "volume", 30]],
+        }
+
+        await cli._handle_jsonrpc_client(  # noqa: SLF001
+            Mock(json=AsyncMock(return_value=message), remote="192.0.2.20")
+        )
+
+        assert handler.call_args.args[0].sender_address == "192.0.2.20"
+
+    @staticmethod
+    def _cometd_volume_request(clientid: str, msgid: str) -> list[dict[str, Any]]:
+        """Return a CometD request of the given client that sets a volume."""
+        return [
+            {
+                "channel": "/slim/request",
+                "id": msgid,
+                "data": {
+                    "request": ["a5:41:d2:cd:cd:05", ["mixer", "volume", 30]],
+                    "response": f"/{clientid}/slim/request",
+                },
+            }
+        ]
+
+    @pytest.mark.asyncio
+    async def test_cometd_commands_carry_their_own_sender(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Should tell the handler which address each CometD request came from."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        handshake = await cli._handle_cometd_client(  # noqa: SLF001
+            Mock(
+                json=AsyncMock(
+                    return_value=[{"channel": "/meta/handshake", "id": "1"}]
+                ),
+                remote="192.0.2.30",
+            )
+        )
+        clientid = json.loads(handshake.text)[0]["clientId"]
+
+        # two requests of one session, both in before either is handled
+        for msgid, address in (("2", "192.0.2.30"), ("3", "192.0.2.31")):
+            cli._process_cometd_messages(  # noqa: SLF001
+                self._cometd_volume_request(clientid, msgid), address
+            )
+        await asyncio.sleep(0)
+
+        senders = [call.args[0].sender_address for call in handler.call_args_list]
+        assert senders == ["192.0.2.30", "192.0.2.31"]
+
+    @pytest.mark.asyncio
+    async def test_pipelined_cometd_command_carries_the_sender_of_its_stream(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Should tell the handler which address an open stream's request came from."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        client = cli._cometd_clients["c1"] = CometDClient(client_id="c1")  # noqa: SLF001
+        body = json.dumps(self._cometd_volume_request("c1", "2")).encode()
+
+        cli._handle_pipelined_cometd_request(client, "192.0.2.40", body)  # noqa: SLF001
+        await asyncio.sleep(0)
+
+        assert handler.call_args.args[0].sender_address == "192.0.2.40"
+
+    @pytest.mark.asyncio
+    async def test_cometd_commands_carry_the_language_they_came_with(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Two requests in before either is handled each keep their own language."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        handshake = await cli._handle_cometd_client(  # noqa: SLF001
+            Mock(
+                json=AsyncMock(
+                    return_value=[{"channel": "/meta/handshake", "id": "1"}]
+                ),
+                headers={"Accept-Language": "de"},
+            )
+        )
+        clientid = json.loads(handshake.text)[0]["clientId"]
+
+        for msgid, language in (("2", "de"), ("3", "fr")):
+            cli._process_cometd_messages(  # noqa: SLF001
+                self._cometd_volume_request(clientid, msgid), None, language
+            )
+        await asyncio.sleep(0)
+
+        languages = [call.args[0].language for call in handler.call_args_list]
+        assert languages == ["de", "fr"]
+
+    @pytest.mark.asyncio
+    async def test_pipelined_cometd_command_carries_its_own_language(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """A request on an open stream keeps its own language, not the stream's."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        client = cli._cometd_clients["c1"] = CometDClient(  # noqa: SLF001
+            client_id="c1", language="de"
+        )
+        body = json.dumps(self._cometd_volume_request("c1", "2")).encode()
+
+        cli._handle_pipelined_cometd_request(client, None, body, "fr")  # noqa: SLF001
+        await asyncio.sleep(0)
+
+        assert handler.call_args.args[0].language == "fr"
+
+    @pytest.mark.asyncio
+    async def test_cometd_subscription_run_again_has_no_sender(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Should only name the sender for the run the client asked for itself."""
+        player_id = "a5:41:d2:cd:cd:05"
+        handler = AsyncMock(return_value={})
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        cli._cometd_clients["c1"] = CometDClient(client_id="c1", player_id=player_id)  # noqa: SLF001
+        subscribe = {
+            "channel": "/slim/subscribe",
+            "id": "2",
+            "data": {
+                "request": [player_id, ["status", "-", 1, "subscribe:60"]],
+                "response": f"/c1/slim/playerstatus/{player_id}",
+            },
+        }
+
+        cli._process_cometd_messages([subscribe], "192.0.2.30")  # noqa: SLF001
+        await asyncio.sleep(0)
+        # the player changed, so the server runs the subscription again
+        await cli._on_player_event(SlimEvent(EventType.PLAYER_UPDATED, player_id))  # noqa: SLF001
+        await asyncio.sleep(0)
+
+        senders = [call.args[0].sender_address for call in handler.call_args_list]
+        assert senders == ["192.0.2.30", None]
+
+    @pytest.mark.asyncio
+    async def test_command_without_a_known_sender(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Should leave the sender open for a command without a known address."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+
+        await cli._handle_command(("a5:41:d2:cd:cd:05", ["mixer", "volume", 30]))  # noqa: SLF001
+
+        assert handler.call_args.args[0].sender_address is None
+
 
 async def send_jsonrpc_request(cli: SlimProtoCLI, request: list) -> dict:
     """Send one slim.request to the JSON-RPC endpoint and return the decoded answer."""
@@ -1076,18 +1245,15 @@ class TestCometDLongPollWait:
         self, dummy_server: SlimServer
     ) -> None:
         """An id-less /slim/request, like SqueezePlay's server switch, still runs."""
-        cli = SlimProtoCLI(dummy_server)
+        received: list[SlimCLICommand] = []
         handled = asyncio.Event()
-        received: list[tuple[str, list[Any]]] = []
 
-        async def handle_command(
-            params: tuple[str, list[Any]],
-            language: str = "",  # noqa: ARG001
-        ) -> dict[str, Any]:
-            received.append(params)
+        def handle(command: SlimCLICommand) -> dict[str, Any]:
+            received.append(command)
             handled.set()
             return {}
 
+        cli = SlimProtoCLI(dummy_server, command_handler=handle)
         handshake_request = Mock(
             json=AsyncMock(return_value=[{"channel": "/meta/handshake", "id": "1"}])
         )
@@ -1108,12 +1274,11 @@ class TestCometDLongPollWait:
                 ]
             )
         )
-        with patch.object(cli, "_handle_command", side_effect=handle_command):
-            await cli._handle_cometd_client(request)  # noqa: SLF001
-            await asyncio.wait_for(handled.wait(), timeout=2)
-            await asyncio.sleep(0)
+        await cli._handle_cometd_client(request)  # noqa: SLF001
+        await asyncio.wait_for(handled.wait(), timeout=2)
+        await asyncio.sleep(0)
 
-        assert received == [["aa:bb:cc:dd:ee:ff", ["connect", "10.0.0.2"]]]
+        assert [(c.command, c.args) for c in received] == [("connect", ["10.0.0.2"])]
         assert cometd_client.queue.empty()
 
     @pytest.mark.asyncio
@@ -1510,7 +1675,8 @@ class TestDeviceAlarm:
     async def test_the_alarm_outlives_the_connection_that_set_it(self) -> None:
         """What a client hands out is a copy, and a new client can be given it back."""
         first = self._client()
-        first.set_alarm(next_at=1_800_000_000, days="1111100")
+        next_at = int(time.time()) + 3600
+        first.set_alarm(next_at=next_at, days="1111100")
         handed_over = first.alarm
 
         assert handed_over is not None
@@ -1519,7 +1685,7 @@ class TestDeviceAlarm:
         second = self._client()
         assert second.alarm is None
         second.restore_alarm(first.alarm)
-        assert second.alarm_fields()["alarm_next"] == 1_800_000_000
+        assert second.alarm_fields()["alarm_next"] == next_at
         # and it can be handed back as nothing, which clears what a client carries
         second.restore_alarm(None)
         assert second.alarm_fields()["alarm_state"] == "none"
@@ -1590,6 +1756,15 @@ class TestDeviceAlarm:
 
         with pytest.raises(ValueError, match="seven characters"):
             client.set_alarm(next_at=int(time.time()) + 60, days=days)
+
+    @pytest.mark.asyncio
+    async def test_an_alarm_in_the_past_is_refused(self) -> None:
+        """A player ignores an alarm in the past, so setting one is a caller error."""
+        client = self._client()
+
+        with pytest.raises(ValueError, match="future"):
+            client.set_alarm(next_at=int(time.time()) - 60)
+        assert client.alarm is None
 
 
 class TestPushPopups:
@@ -1728,40 +1903,6 @@ class TestStatusShape:
         status = await self._status(dummy_server, dummy_player)
 
         assert status["mode"] == "play"
-        assert status["waitingToPlay"] == 1
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("state", [PlayerState.BUFFERING, PlayerState.BUFFER_READY])
-    async def test_waiting_to_play_is_left_out_while_the_current_track_plays_out(
-        self,
-        dummy_server: SlimServer,
-        dummy_player: SlimClient,
-        state: PlayerState,
-    ) -> None:
-        """A gapless handoff buffers the next track while the current one plays."""
-        dummy_player.state = state
-        dummy_player.current_media = self._media(duration=265)  # type: ignore[misc]
-        dummy_player.awaiting_stream_start = False  # type: ignore[misc]
-
-        status = await self._status(dummy_server, dummy_player)
-
-        assert "waitingToPlay" not in status
-
-    @pytest.mark.asyncio
-    @pytest.mark.parametrize("state", [PlayerState.BUFFERING, PlayerState.BUFFER_READY])
-    async def test_waiting_to_play_is_sent_while_a_new_stream_is_awaited(
-        self,
-        dummy_server: SlimServer,
-        dummy_player: SlimClient,
-        state: PlayerState,
-    ) -> None:
-        """After a flush (a seek or a new track) nothing plays until it starts."""
-        dummy_player.state = state
-        dummy_player.current_media = self._media(duration=265)  # type: ignore[misc]
-        dummy_player.awaiting_stream_start = True  # type: ignore[misc]
-
-        status = await self._status(dummy_server, dummy_player)
-
         assert status["waitingToPlay"] == 1
 
     @pytest.mark.asyncio
@@ -2013,13 +2154,17 @@ class TestCometDStreamingConnection:
     """A client keeping one streaming CometD connection open, as LMS serves it."""
 
     @staticmethod
-    async def _post(writer: asyncio.StreamWriter, messages: list[dict]) -> None:
+    async def _post(
+        writer: asyncio.StreamWriter, messages: list[dict], extra_headers: bytes = b""
+    ) -> None:
         """Send one POST /cometd on the connection, without waiting for its response."""
         body = json.dumps(messages).encode()
         writer.write(
             b"POST /cometd HTTP/1.1\r\nHost: test\r\n"
             b"Content-Type: text/json;charset=UTF-8\r\n"
-            b"Content-Length: %d\r\n\r\n" % len(body) + body
+            + extra_headers
+            + b"Content-Length: %d\r\n\r\n" % len(body)
+            + body
         )
         await writer.drain()
 
@@ -2081,6 +2226,40 @@ class TestCometDStreamingConnection:
             )
             async with asyncio.timeout(1):
                 await self._read_until(reader, b'"id": "3", "channel": "/meta/connect"')
+        finally:
+            writer.close()
+            await server.cli.stop()
+
+    async def test_a_pipelined_request_carries_its_accept_language(self) -> None:
+        """The header of a request sent on the open stream reaches the handler."""
+        server, _reader, writer, client_id = await self._open_stream()
+        received: list[SlimCLICommand] = []
+        handled = asyncio.Event()
+
+        def handle(command: SlimCLICommand) -> dict[str, Any]:
+            received.append(command)
+            handled.set()
+            return {}
+
+        server.cli.command_handler = handle
+        try:
+            await self._post(
+                writer,
+                [
+                    {
+                        "channel": "/slim/request",
+                        "id": "3",
+                        "data": {
+                            "request": ["", ["menu", 0, 100]],
+                            "response": f"/{client_id}/slim/request",
+                        },
+                    }
+                ],
+                b"Accept-Language: fr\r\n",
+            )
+            async with asyncio.timeout(1):
+                await handled.wait()
+            assert received[0].language == "fr"
         finally:
             writer.close()
             await server.cli.stop()

@@ -44,6 +44,8 @@ from .errors import UnsupportedContentType
 from .models import (
     CODEC_MAPPING,
     DEVICE_TYPE,
+    DEVICE_TYPE_CODECS,
+    DEVICE_TYPE_MAX_SAMPLE_RATE,
     FORMAT_BYTE,
     PCM_SAMPLE_RATE,
     PCM_SAMPLE_SIZE,
@@ -141,9 +143,10 @@ class SlimClient:
         # ignore trailing STMt heartbeats of the flushed stream so elapsed_time
         # doesn't keep reporting the previous position (e.g. right after a seek)
         self._awaiting_stream_start: bool = False
-        # set while a new stream (strm-s) awaits its STMc; the player sends the new
-        # stream's RESP only after that STMc, so a RESP before it is stale
-        self._awaiting_stmc: bool = False
+        # the streams (strm-s) the player has not answered with an STMc yet; it sends
+        # the RESP of a stream only after that stream's STMc, so a RESP that arrives
+        # while one is open is stale
+        self._unconfirmed_streams: int = 0
         # the stale RESP guard only applies to players known to send STMc
         self._stmc_seen: bool = False
         # set once the current stream's STMc arrived; any end of stream (DSCO)
@@ -251,12 +254,18 @@ class SlimClient:
     @property
     def max_sample_rate(self) -> int:
         """Return max sample rate supported by the player."""
-        return self._capabilities.get("MaxSampleRate", FALLBACK_SAMPLE_RATE)
+        return self._capabilities.get(
+            "MaxSampleRate",
+            DEVICE_TYPE_MAX_SAMPLE_RATE.get(self._device_type, FALLBACK_SAMPLE_RATE),
+        )
 
     @property
     def supported_codecs(self) -> list[str]:
         """Return supported codecs by the player."""
-        return self._capabilities.get("SupportedCodecs", FALLBACK_CODECS)
+        return self._capabilities.get(
+            "SupportedCodecs",
+            DEVICE_TYPE_CODECS.get(self._device_type, FALLBACK_CODECS),
+        )
 
     @property
     def firmware(self) -> str:
@@ -293,11 +302,6 @@ class SlimClient:
     def muted(self) -> bool:
         """Return current mute state of player."""
         return self._muted
-
-    @property
-    def awaiting_stream_start(self) -> bool:
-        """Return whether a new stream was requested and has not started playing yet."""
-        return self._awaiting_stream_start
 
     @property
     def state(self) -> PlayerState:
@@ -483,8 +487,8 @@ class SlimClient:
 
     @property
     def current_media(self) -> MediaDetails | None:
-        """Return the currently playing media(details)."""
-        return self._current_media
+        """Return the playing media, or the stream that replaces a flushed one."""
+        return self._current_media or self._buffering_media
 
     @property
     def next_media(self) -> MediaDetails | None:
@@ -573,20 +577,21 @@ class SlimClient:
         snooze_seconds: int = 540,
         timeout_seconds: int = 3600,
     ) -> None:
-        """Set the alarm this player keeps for itself.
+        """
+        Set the player's local alarm, which can ring even when disconnected.
 
-        A SqueezePlay player (Radio, Touch, Controller, Boom) runs its own alarm: an RTC
-        timer it arms itself, snooze, a weekday mask and a fallback tone when no audio
-        arrives. All it needs is the next time and the mask, which travel in the player
-        status document, see ``alarm_fields()``.
+        The server keeps the alarm across reconnects. After a process restart,
+        the host must set it again.
 
-        :param next_at: Unix time of the next alarm, in seconds; must lie in the
-            future, a player ignores an alarm in the past.
+        :param next_at: Future Unix timestamp in seconds.
         :param repeat: Let the player re-arm the next matching day by itself.
         :param days: Seven characters, Sunday first, ``1`` for a day it rings.
         :param snooze_seconds: How long the player snoozes when snooze is pressed.
         :param timeout_seconds: When the player silences an alarm nobody dismissed.
         """
+        if next_at <= time.time():
+            msg = "next_at must be in the future"
+            raise ValueError(msg)
         if len(days) != 7 or set(days) - {"0", "1"}:
             msg = f"days must be seven characters of 0 or 1, got {days!r}"
             raise ValueError(msg)
@@ -607,41 +612,21 @@ class SlimClient:
         self.signal_update()
 
     def clear_alarm(self) -> None:
-        """Clear the alarm this player keeps for itself.
-
-        The keys stay in the status document with ``alarm_state`` ``none``: that is what
-        disarms a player that is already armed, so the document keeps carrying it.
-        """
+        """Disarm the player's local alarm."""
         self._alarm = None
         self.signal_update()
 
     @property
     def alarm(self) -> dict[str, Any] | None:
-        """Return the alarm this player keeps for itself, None when it has none.
-
-        The alarm outlives the connection that set it (the player keeps it in its own
-        RTC), so the server hands it to the client of a reconnecting player, see
-        ``restore_alarm``.
-        """
+        """Return a copy of the configured alarm, or None if unset."""
         return None if self._alarm is None else dict(self._alarm)
 
     def restore_alarm(self, alarm: dict[str, Any] | None) -> None:
-        """Take over the alarm of a previous connection of this player.
-
-        A client is created per connection, so without this the status document of the
-        new connection would carry ``alarm_state`` ``none`` and disarm an alarm the
-        player was keeping through a Wi-Fi drop or a server restart.
-
-        :param alarm: The alarm that connection was given, as ``alarm`` reports it.
-        """
+        """Restore the alarm from this player's previous connection."""
         self._alarm = None if alarm is None else dict(alarm)
 
     def alarm_fields(self) -> dict[str, Any]:
-        """Return the alarm keys for the player status document.
-
-        :returns: ``alarm_state`` and, with an alarm set, its time, version, repeat and
-            weekday mask; snooze and timeout always, as a player reads them together.
-        """
+        """Return the alarm fields for the player status document."""
         if self._alarm is None:
             return {
                 "alarm_state": "none",
@@ -744,6 +729,8 @@ class SlimClient:
             # flush buffers before playback of a new track
             await self._send_strm(b"f", autostart=b"0")
             await self._send_strm(b"q", flags=0)
+            # as in LMS, a flushed track is over: the new stream is current
+            self._current_media = None
             self._next_media = None
             # the flushed stream's position no longer applies; reset the elapsed
             # baseline and ignore the flushed stream's trailing STMt heartbeats
@@ -838,7 +825,7 @@ class SlimClient:
         )
         self._auto_play = autostart
         self._start_held = not autostart and self._state == PlayerState.PAUSED
-        self._awaiting_stmc = self._stmc_seen
+        self._unconfirmed_streams += 1
         self._stream_stmc = False
         await self._send_strm(
             command=b"s",
@@ -1309,13 +1296,19 @@ class SlimClient:
         self.logger.debug("AUDg received - %s", data)
         # Some players may send this as acknowledge of volume change (audg command).
 
+    @property
+    def _awaiting_stmc(self) -> bool:
+        """Return whether the newest stream still awaits its STMc from the player."""
+        return self._stmc_seen and self._unconfirmed_streams > 0
+
     def _process_stat_stmc(self, data: bytes) -> None:
         """Process incoming stat STMc message (connected)."""
         self.logger.debug("STMc received - connected.")
         # srtm-s command received. Guaranteed to be the first response to an strm-s.
         self._stmc_seen = True
-        self._awaiting_stmc = False
-        self._stream_stmc = True
+        self._unconfirmed_streams = max(self._unconfirmed_streams - 1, 0)
+        # the STMc of a stream that was replaced since leaves the newest one unconfirmed
+        self._stream_stmc = self._unconfirmed_streams == 0
 
     def _process_stat_stmd(self, data: bytes) -> None:
         """Process incoming stat STMd message (decoder ready)."""

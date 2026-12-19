@@ -258,6 +258,45 @@ class TestGaplessHandoffState:
         assert live_client.state == PlayerState.BUFFERING
 
 
+class TestCurrentMediaOfANewStream:
+    """As in LMS, a flushed track is over, while a gapless one plays until STMs."""
+
+    @staticmethod
+    async def _play(client: SlimClient, url: str) -> None:
+        """Start a track the way the player reports it."""
+        await client.play_url(url=url)
+        client._process_stat_stmc(b"")  # noqa: SLF001
+        await client._process_stat_stms(b"")  # noqa: SLF001
+
+    @pytest.mark.asyncio
+    async def test_a_flush_makes_the_new_stream_current_before_it_starts(
+        self, live_client: SlimClient
+    ) -> None:
+        """The stream that replaces a flushed one is current while it buffers."""
+        await self._play(live_client, _TRACK_URL)
+
+        await live_client.play_url(url=_NEXT_URL)
+
+        assert live_client.current_media is not None
+        assert live_client.current_media.url == _NEXT_URL
+
+    @pytest.mark.asyncio
+    async def test_a_gapless_stream_is_current_once_it_starts(
+        self, live_client: SlimClient
+    ) -> None:
+        """The playing track stays current until the enqueued one starts."""
+        await self._play(live_client, _TRACK_URL)
+        live_client._process_stat_stmd(b"")  # noqa: SLF001
+
+        await live_client.play_url(url=_NEXT_URL, enqueue=True)
+        assert live_client.current_media is not None
+        assert live_client.current_media.url == _TRACK_URL
+
+        await live_client._process_stat_stms(b"")  # noqa: SLF001
+        assert live_client.current_media is not None
+        assert live_client.current_media.url == _NEXT_URL
+
+
 def _press(client: SlimClient, kind: str, key: str, timestamp: int = 1000) -> None:
     """Let the player report a press of play or pause, on a button or the remote."""
     if kind == "butn":
@@ -617,6 +656,40 @@ class TestStaleRespIsIgnored:
         ]
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "old_resp",
+        [_RESP_OK, b"HTTP/1.0 404 Not Found\r\n\r\n"],
+        ids=["ok", "not found"],
+    )
+    @pytest.mark.parametrize("stmc_seen", [True, False])
+    async def test_resp_of_a_stream_replaced_before_its_stmc_is_ignored(
+        self, live_client: SlimClient, old_resp: bytes, *, stmc_seen: bool
+    ) -> None:
+        """The STMc of a replaced stream leaves the RESP of that stream unhandled."""
+        if stmc_seen:
+            live_client._process_stat_stmc(b"")  # noqa: SLF001
+        await live_client.play_url(url=_TRACK_URL, mime_type="audio/wav")
+        await live_client.play_url(url=_NEXT_URL, mime_type="audio/wav")
+        live_client.send_frame = AsyncMock()
+
+        # the player only now takes up the first stream, and gets its response
+        live_client._process_stat_stmc(b"")  # noqa: SLF001
+        await live_client._process_resp(old_resp)  # noqa: SLF001
+
+        live_client.send_frame.assert_not_called()
+        assert live_client.state == PlayerState.BUFFERING
+        assert live_client.current_media is not None
+        assert live_client.current_media.url == _NEXT_URL
+
+        live_client._process_stat_stmc(b"")  # noqa: SLF001
+        await live_client._process_resp(_RESP_OK)  # noqa: SLF001
+
+        assert live_client.send_frame.await_args_list == [
+            call(b"codc", b"p1321"),
+            call(b"cont", _CONT_PAYLOAD),
+        ]
+
+    @pytest.mark.asyncio
     async def test_player_without_stmc_still_gets_cont(
         self, live_client: SlimClient
     ) -> None:
@@ -676,6 +749,23 @@ class TestStaleEndOfPlaybackIsIgnored:
         assert live_client.current_media is not None
         assert live_client.current_media.url == _TRACK_URL
         assert await self._listed_tracks(live_client) == ["Two"]
+
+    @pytest.mark.asyncio
+    async def test_the_end_of_a_stream_replaced_before_its_stmc_keeps_the_new_stream(
+        self, live_client: SlimClient
+    ) -> None:
+        """An STMu after the STMc of a replaced stream leaves the stream after it."""
+        await self._play_first_track(live_client)
+
+        await live_client.play_url(url=_NEXT_URL, metadata={"title": "Two"})
+        await live_client.play_url(url=_TRACK_URL, metadata={"title": "Three"})
+        await self._report(live_client, b"STMc", b"STMd", b"STMu")
+        await self._report(live_client, b"STMc", b"STMs")
+
+        assert live_client.state == PlayerState.PLAYING
+        assert live_client.current_media is not None
+        assert live_client.current_media.url == _TRACK_URL
+        assert await self._listed_tracks(live_client) == ["Three"]
 
     @pytest.mark.asyncio
     async def test_the_end_of_a_stream_that_never_started_stops_the_player(
@@ -790,8 +880,11 @@ class TestUpdateMetadata:
         """A stream that buffers starts with the metadata it was given last."""
         await live_client.play_url(url=_TRACK_URL, metadata={"title": "Old"})
         await live_client._process_stat_stms(b"")  # noqa: SLF001
+        live_client._process_stat_stmd(b"")  # noqa: SLF001
         await live_client.play_url(
-            url="http://127.0.0.1:8080/next.wav", metadata={"title": "One"}
+            url="http://127.0.0.1:8080/next.wav",
+            metadata={"title": "One"},
+            enqueue=True,
         )
 
         await live_client.update_metadata({"title": "Two"})
@@ -1102,6 +1195,17 @@ class TestShortStreamStarts:
         slim_client, _ = player
         slim_client._stmc_seen = stmc_seen  # noqa: SLF001
         await self._play_and_receive(player, _frame(b"DSCO", b"\x00"))
+
+        assert not self._unpaused(slim_client)
+
+    @pytest.mark.asyncio
+    async def test_end_of_a_stream_replaced_before_its_stmc_is_ignored(
+        self, player: tuple[SlimClient, asyncio.StreamReader]
+    ) -> None:
+        """The end of a stream that was replaced before its STMc starts nothing."""
+        slim_client, _ = player
+        await slim_client.play_url(url=_NEXT_URL)
+        await self._play_and_receive(player, _stat(b"STMc"), _frame(b"DSCO", b"\x00"))
 
         assert not self._unpaused(slim_client)
 
@@ -2244,6 +2348,108 @@ class TestHeadlessSqueezeEsp32:
 
         assert client.device_type == "squeezeesp32"
         assert client.min_sync_adjust == 10
+
+
+class TestPlayerFormats:
+    """A player's codecs and max sample rate: as reported, else known for its model."""
+
+    @staticmethod
+    async def _connect(
+        client: SlimClient, device_id: int, capabilities: bytes = b""
+    ) -> None:
+        """Process a HELO for `device_id` that ends with `capabilities`."""
+        client.send_frame = AsyncMock()
+        header = bytes([device_id, 0]) + b"\xaa\xbb\xcc\xdd\xee\xff" + bytes(28)
+        await client._process_helo(header + capabilities)  # noqa: SLF001
+        client.disconnect()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("device_id", "what", "codecs", "max_sample_rate"),
+        [
+            (2, "Squeezebox", ["aif", "pcm", "mp3"], 48000),
+            (4, "Squeezebox2/Classic", ["ogg", "flc", "aif", "pcm", "mp3"], 48000),
+            (5, "Transporter", ["ogg", "flc", "aif", "pcm", "mp3"], 96000),
+            (7, "Receiver", ["ogg", "flc", "aif", "pcm", "mp3"], 48000),
+            (10, "Boom", ["ogg", "flc", "aif", "pcm", "mp3"], 48000),
+        ],
+    )
+    async def test_hardware_without_capabilities_gets_the_lms_formats(
+        self,
+        client: SlimClient,
+        device_id: int,
+        what: str,
+        codecs: list[str],
+        max_sample_rate: int,
+    ) -> None:
+        """Hardware that reports no formats gets those LMS hardcodes for it."""
+        await self._connect(client, device_id)
+
+        assert client.supported_codecs == codecs, what
+        assert client.max_sample_rate == max_sample_rate, what
+
+    @pytest.mark.asyncio
+    async def test_reported_formats_win(self, client: SlimClient) -> None:
+        """Codecs and a max sample rate in the HELO replace the known ones."""
+        await self._connect(client, 10, b"MaxSampleRate=44100,mp3")
+
+        assert client.supported_codecs == ["mp3"]
+        assert int(client.max_sample_rate) == 44100
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("device_id", "capabilities", "codecs", "max_sample_rate"),
+        [
+            (
+                12,
+                b"Model=squeezelite,MaxSampleRate=192000,aac,ogg,flc,aif,pcm,mp3",
+                ["aac", "ogg", "flc", "aif", "pcm", "mp3"],
+                192000,
+            ),
+            (
+                9,
+                b"Model=baby,alc,aac,ogg,ogf,flc,aif,pcm,mp3,MaxSampleRate=48000",
+                ["alc", "aac", "ogg", "ogf", "flc", "aif", "pcm", "mp3"],
+                48000,
+            ),
+        ],
+    )
+    async def test_players_with_capabilities_keep_them(
+        self,
+        client: SlimClient,
+        device_id: int,
+        capabilities: bytes,
+        codecs: list[str],
+        max_sample_rate: int,
+    ) -> None:
+        """Squeezelite and SqueezePlay players get the formats they report."""
+        await self._connect(client, device_id, capabilities)
+
+        assert client.supported_codecs == codecs
+        assert int(client.max_sample_rate) == max_sample_rate
+
+    @pytest.mark.asyncio
+    async def test_unknown_device_gets_the_generic_fallback(
+        self, client: SlimClient
+    ) -> None:
+        """A device type without known formats gets pcm and mp3 up to 96kHz."""
+        await self._connect(client, 99)
+
+        assert client.device_type == "unknown device"
+        assert client.supported_codecs == ["pcm", "mp3"]
+        assert client.max_sample_rate == 96000
+
+    @pytest.mark.asyncio
+    async def test_boom_plays_flac_without_a_warning(
+        self, live_client: SlimClient, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """The Boom's FLAC support is known, so a FLAC stream raises no warning."""
+        await self._connect(live_client, 10)
+
+        with caplog.at_level(logging.WARNING):
+            await live_client.play_url(url="http://127.0.0.1:8080/track.flac")
+
+        assert "did not report support" not in caplog.text
 
 
 def _led_colors(client: SlimClient) -> list[int]:
