@@ -1481,16 +1481,21 @@ class SlimProtoCLI:
         """Forward player events."""
         if not event.player_id:
             return
-        client = next(
-            (
-                x
-                for x in self._cometd_clients.values()
-                if x.player_id == event.player_id
-            ),
-            None,
-        )
-        if not client:
-            return
+        # a player can be shown by several clients at once (itself, a Controller)
+        for client in [
+            x for x in self._cometd_clients.values() if x.player_id == event.player_id
+        ]:
+            await self._forward_player_event(client, event)
+
+    async def _forward_player_event(
+        self, client: CometDClient, event: SlimEvent
+    ) -> None:
+        """
+        Signal a player event to one CometD client that follows the player.
+
+        :param client: The CometD client to signal.
+        :param event: The player event.
+        """
         # regular player updated (or connected) event, signal playerstatus
         if event.type in (EventType.PLAYER_CONNECTED, EventType.PLAYER_UPDATED):
             if sub := client.slim_subscriptions.get(
@@ -1640,8 +1645,18 @@ class SlimProtoCLI:
         :param body: The request as it came in on the stream.
         :param language: The Accept-Language of the request, "" when it had none.
         """
+        try:
+            messages = json.loads(body)
+        except ValueError:
+            # one bad request must not take the whole stream down
+            self.logger.getChild("cometd").warning(
+                "Ignoring invalid request on the stream of client %s: %r",
+                client.client_id,
+                body[:200],
+            )
+            return
         _, response, _ = self._process_cometd_messages(
-            json.loads(body), sender_address, language
+            messages, sender_address, language
         )
         for msg in response:
             with suppress(asyncio.QueueFull):

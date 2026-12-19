@@ -962,6 +962,55 @@ class TestCommandHandler:
         assert handler.call_args.args[0].language == "fr"
 
     @pytest.mark.asyncio
+    async def test_an_invalid_pipelined_request_is_ignored(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """A request that is no JSON is dropped, and the stream goes on."""
+        handler = AsyncMock(return_value=None)
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        client = cli._cometd_clients["c1"] = CometDClient(client_id="c1")  # noqa: SLF001
+        body = json.dumps(self._cometd_volume_request("c1", "2")).encode()
+
+        cli._handle_pipelined_cometd_request(client, None, b"[{not json")  # noqa: SLF001
+        cli._handle_pipelined_cometd_request(client, None, body)  # noqa: SLF001
+        await asyncio.sleep(0)
+
+        handler.assert_awaited_once()
+
+    @pytest.mark.asyncio
+    async def test_a_player_event_reaches_every_client_of_the_player(
+        self, dummy_server: SlimServer
+    ) -> None:
+        """Two clients that show the same player both get its new status."""
+        player_id = "a5:41:d2:cd:cd:05"
+        handler = AsyncMock(return_value={})
+        cli = SlimProtoCLI(dummy_server, command_handler=handler)
+        for client_id in ("c1", "c2"):
+            cli._cometd_clients[client_id] = CometDClient(  # noqa: SLF001
+                client_id=client_id, player_id=player_id
+            )
+            cli._process_cometd_messages(  # noqa: SLF001
+                [
+                    {
+                        "channel": "/slim/subscribe",
+                        "id": "2",
+                        "data": {
+                            "request": [player_id, ["status", "-", 1, "subscribe:60"]],
+                            "response": f"/{client_id}/slim/playerstatus/{player_id}",
+                        },
+                    }
+                ],
+                None,
+            )
+        await asyncio.sleep(0)
+        handler.reset_mock()
+
+        await cli._on_player_event(SlimEvent(EventType.PLAYER_UPDATED, player_id))  # noqa: SLF001
+        await asyncio.sleep(0)
+
+        assert handler.await_count == 2
+
+    @pytest.mark.asyncio
     async def test_cometd_subscription_run_again_has_no_sender(
         self, dummy_server: SlimServer
     ) -> None:
