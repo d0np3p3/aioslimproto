@@ -15,6 +15,7 @@ from aiohttp import web
 import pytest
 
 from aioslimproto.cli import (
+    MAX_WAITING_MESSAGES,
     CometDClient,
     SlimCLICommand,
     SlimProtoCLI,
@@ -1865,10 +1866,10 @@ class TestPushPopups:
     ) -> None:
         """The popup is a courtesy, so a backlog on the connection never raises."""
         cli, client = self._cli_with_subscription(dummy_server)
-        for _ in range(client.queue.maxsize):
+        for _ in range(MAX_WAITING_MESSAGES):
             client.queue.put_nowait({"channel": "x", "id": 0, "data": {}})  # type: ignore[typeddict-item]
         cli.push_show_briefly("a5:41:d2:cd:cd:05", ["Adding", "A Song"])
-        assert client.queue.full()
+        assert client.queue.qsize() == MAX_WAITING_MESSAGES
 
 
 class TestStatusShape:
@@ -2274,3 +2275,102 @@ class TestCometDStreamingConnection:
                     await asyncio.sleep(0.05)
         finally:
             await server.cli.stop()
+
+
+def _status_subscriber(cli: SlimProtoCLI) -> CometDClient:
+    """Return a client of the CLI that follows the status of player p1."""
+    client = CometDClient("cid", "p1", streaming=True)
+    cli._cometd_clients["cid"] = client  # noqa: SLF001
+    channel = "/cid/slim/playerstatus/p1"
+    client.slim_subscriptions[channel] = cast(
+        "Any",
+        {
+            "channel": "/slim/subscribe",
+            "id": 1,
+            "data": {"response": channel, "request": ["p1", ["status", "-", 10]]},
+        },
+    )
+    return client
+
+
+def _messages(client: CometDClient) -> list[Any]:
+    return [client.queue.get_nowait() for _ in range(client.queue.qsize())]
+
+
+@pytest.mark.asyncio
+async def test_a_client_that_is_behind_still_gets_the_answer_to_its_request(
+    dummy_server: SlimServer,
+) -> None:
+    """State changes leave one status waiting, and pushes never displace an answer."""
+
+    async def _answer(command: SlimCLICommand) -> dict[str, Any]:
+        return {"command": command.command}
+
+    cli = SlimProtoCLI(dummy_server, command_handler=_answer)
+    client = _status_subscriber(cli)
+    for _ in range(60):
+        await cli._on_player_event(  # noqa: SLF001
+            SlimEvent(EventType.PLAYER_UPDATED, "p1")
+        )
+    await asyncio.sleep(0.01)
+    assert [message["id"] for message in _messages(client)] == [1]
+
+    for _ in range(MAX_WAITING_MESSAGES):
+        client.queue.put_nowait(cast("Any", {"channel": "x", "id": 0, "data": {}}))
+    request = {
+        "id": 9,
+        "data": {"response": "/cid/slim/request", "request": ["p1", ["menu"]]},
+    }
+    cli._handle_cometd_client_request(client, request)  # noqa: SLF001
+    await asyncio.sleep(0.01)
+    assert _messages(client)[-1]["data"] == {"command": "menu"}
+
+
+@pytest.mark.asyncio
+async def test_a_status_that_took_longer_does_not_replace_a_later_one(
+    dummy_server: SlimServer,
+) -> None:
+    """The client must end on the latest state, whichever run is ready first."""
+    runs = 0
+    slow = asyncio.Event()
+
+    async def _answer(_command: SlimCLICommand) -> dict[str, Any]:
+        nonlocal runs
+        runs += 1
+        run = runs
+        if run == 1:
+            await slow.wait()
+        return {"run": run}
+
+    cli = SlimProtoCLI(dummy_server, command_handler=_answer)
+    client = _status_subscriber(cli)
+    for _ in range(2):
+        await cli._on_player_event(  # noqa: SLF001
+            SlimEvent(EventType.PLAYER_UPDATED, "p1")
+        )
+    await asyncio.sleep(0.01)
+    slow.set()
+    await asyncio.sleep(0.01)
+    assert [message["data"] for message in _messages(client)] == [{"run": 2}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"channel": "/slim/request"},
+        {"channel": "/slim/request", "data": {"request": ["p1", ["menu"]]}},
+        {"channel": "/slim/subscribe", "id": 1, "data": {"response": "/cid/x"}},
+    ],
+)
+async def test_an_incomplete_request_only_takes_itself_down(
+    dummy_server: SlimServer, message: dict[str, Any]
+) -> None:
+    """The stream it came in on carries everything else of the client."""
+    cli = SlimProtoCLI(dummy_server, command_handler=lambda _command: {})
+    client = _status_subscriber(cli)
+    cli._handle_pipelined_cometd_request(  # noqa: SLF001
+        client, None, json.dumps([{"clientId": "cid", **message}]).encode()
+    )
+    await asyncio.sleep(0.01)
+    assert "cid" in cli._cometd_clients  # noqa: SLF001
