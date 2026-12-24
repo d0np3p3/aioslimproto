@@ -1118,9 +1118,9 @@ class SlimProtoCLI:
         for index, player in enumerate(self.server.players):
             if isinstance(start_index, int) and index < start_index:
                 continue
-            if len(players) > limit:
+            if len(players) >= limit:
                 break
-            item = create_player_item(start_index + index, player)
+            item = create_player_item(index, player)
             item["name"] = self._display_name(player)
             players.append(item)
         return ServerStatusResponse(
@@ -1138,7 +1138,7 @@ class SlimProtoCLI:
                 "info total songs": 0,
                 "info total artists": 0,
                 "players_loop": players,
-                "player count": len(players),
+                "player count": len(self.server.players),
                 "other player count": 0,
                 "other_players_loop": [],
             },
