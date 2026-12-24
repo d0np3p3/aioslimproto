@@ -19,6 +19,7 @@ from aioslimproto.cli import (
     SlimCLICommand,
     SlimProtoCLI,
     _drop_empty_quality_fields,
+    parse_args,
     playlist_item_from_media_details,
 )
 from aioslimproto.client import SlimClient
@@ -2373,3 +2374,42 @@ async def test_a_window_of_the_players_in_the_server_status(
     response = await cli._handle_command(("", ["serverstatus", start, limit]))  # noqa: SLF001
     assert [p["playerindex"] for p in response["players_loop"]] == expected
     assert response["player count"] == 4
+
+
+@pytest.mark.parametrize(
+    ("text", "value"),
+    [
+        ("5", 5),
+        ("-5", -5),
+        ("0", 0),
+        ("7.5", 7.5),
+        ("7.0", 7),
+        ("+5", "+5"),
+        ("007", "007"),
+        ("1e5", "1e5"),
+        ("nan", "nan"),
+        ("infinity", "infinity"),
+        ("1_000", "1_000"),
+        ("12345678901234567890", 12345678901234567890),
+    ],
+)
+def test_only_what_is_written_as_a_number_becomes_one(
+    text: str, value: str | float
+) -> None:
+    """A search for "007" or "nan" and a long id must stay what they are."""
+    assert parse_args([text, f"search:{text}"]) == ([value], {"search": value})
+
+
+@pytest.mark.asyncio
+async def test_a_command_handler_gets_the_arguments_as_they_were_sent(
+    dummy_server: SlimServer, writer: Mock
+) -> None:
+    """A text with a colon looks tagged, so its position is only known here."""
+    commands: list[SlimCLICommand] = []
+    cli = SlimProtoCLI(dummy_server, command_handler=commands.append)
+    await cli._handle_command(  # noqa: SLF001
+        ("p1", ["display", "Doorbell: front", "007", 5])
+    )
+    await send_cli_command(cli, writer, "display Doorbell%3A%20front 007 5")
+    assert commands[0].raw_args == ["Doorbell: front", "007", 5]
+    assert commands[1].raw_args == ["Doorbell: front", "007", "5"]

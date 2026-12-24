@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-import contextlib
 from contextlib import suppress
 from dataclasses import dataclass, field
 from functools import partial
@@ -90,6 +89,9 @@ class SlimCLICommand:
     sender_address: str | None = None
     # the Accept-Language of the controller (SqueezePlay: its locale, lowercase, as "de"), "" when unknown
     language: str = ""
+    # the arguments as they were sent: a text with a colon ("Doorbell: front") ends up in kwargs, which a
+    # command that takes texts by their position cannot tell from a tagged parameter
+    raw_args: list[SlimCLIScalar] = field(default_factory=list)
 
 
 SlimCLICommandHandler = Callable[
@@ -119,6 +121,11 @@ class CometDClient:
     language: str = ""
 
 
+# A number as a client writes one. Digits that would not come back the same (a leading zero, as in a
+# search for "007") are a text, and so is what only float() takes for a number ("1e5", "nan").
+NUMBER = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?")
+
+
 def parse_value(
     raw_value: SlimCLIScalar,
 ) -> SlimCLIScalar | tuple[str, SlimCLIScalar]:
@@ -134,9 +141,11 @@ def parse_value(
             # this is a key:value pair
             key, value = raw_value.split(":", 1)
 
-        with contextlib.suppress(ValueError):
-            # number that starts with a + indicates a relative value
-            if not value.startswith("+"):
+        # number that starts with a + indicates a relative value
+        if number := NUMBER.fullmatch(value):
+            if number.group(2) is None:
+                value = int(value)
+            else:
                 value = float(value)
                 if value.is_integer():
                     value = int(value)
@@ -330,6 +339,7 @@ class SlimProtoCLI:
                     args=args,
                     kwargs=kwargs,
                     sender_address=sender_address,
+                    raw_args=list(command_params),
                 )
                 self.logger.debug(
                     "Handling CLI-request (player: %s command: %s - args: %s - kwargs: %s)",
@@ -915,6 +925,7 @@ class SlimProtoCLI:
             kwargs=kwargs,
             sender_address=sender_address,
             language=language,
+            raw_args=list(params[1][1:]),
         )
         if (
             player_id
