@@ -2352,3 +2352,24 @@ class TestCometDStreamingConnection:
                     await asyncio.sleep(0.05)
         finally:
             await server.cli.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("start", "limit", "expected"),
+    [(0, 2, ["0", "1"]), (1, 50, ["1", "2", "3"]), (2, 1, ["2"]), (0, 0, [])],
+)
+async def test_a_window_of_the_players_in_the_server_status(
+    dummy_player: SlimClient,
+    start: int,
+    limit: int,
+    expected: list[str],
+) -> None:
+    """The players asked for by their index, next to how many there are."""
+    server = SimpleNamespace(
+        logger=logging.getLogger(), players=[dummy_player] * 4, ip_address="127.0.0.1"
+    )
+    cli = SlimProtoCLI(cast("SlimServer", server))
+    response = await cli._handle_command(("", ["serverstatus", start, limit]))  # noqa: SLF001
+    assert [p["playerindex"] for p in response["players_loop"]] == expected
+    assert response["player count"] == 4
