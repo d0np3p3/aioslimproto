@@ -109,14 +109,15 @@ class CometDClient:
 
     client_id: str
     player_id: str = ""
-    queue: asyncio.Queue[CometDResponse] = field(
-        default_factory=lambda: asyncio.Queue(maxsize=50)
-    )
+    queue: asyncio.Queue[CometDResponse] = field(default_factory=asyncio.Queue)
     last_seen: int = int(time.time())
     first_event: CometDResponse | None = None
     meta_subscriptions: set[str] = field(default_factory=set)
     slim_subscriptions: dict[str, SlimSubscribeMessage] = field(default_factory=dict)
     streaming: bool = False
+    # per channel of a status subscription: how often it ran, and the latest run that was answered
+    status_runs: dict[str, int] = field(default_factory=dict)
+    answered_status_runs: dict[str, int] = field(default_factory=dict)
     # the Accept-Language of the client's last request, also for the requests its subscriptions repeat
     language: str = ""
 
@@ -124,6 +125,10 @@ class CometDClient:
 # A number as a client writes one. Digits that would not come back the same (a leading zero, as in a
 # search for "007") are a text, and so is what only float() takes for a number ("1e5", "nan").
 NUMBER = re.compile(r"-?(0|[1-9][0-9]*)(\.[0-9]+)?")
+# How many messages may wait for a client before what it did not ask for is left out
+MAX_WAITING_MESSAGES = 50
+# The subscriptions whose every answer is a complete state, so that only the latest one counts
+STATUS_COMMANDS = ("status", "serverstatus")
 
 
 def parse_value(
@@ -871,6 +876,18 @@ class SlimProtoCLI:
         """
         # taken now, as the next request of the client may change it before the command runs
         language = client.language
+        channel = ""
+        is_status = False
+        # a request that is not complete fails below, where it only takes itself down
+        with suppress(KeyError, IndexError, TypeError):
+            channel = cometd_request["data"]["response"]
+            is_status = (
+                cometd_request.get("channel") == "/slim/subscribe"
+                and cometd_request["data"]["request"][1][0] in STATUS_COMMANDS
+            )
+        run = 0
+        if is_status:
+            run = client.status_runs[channel] = client.status_runs.get(channel, 0) + 1
 
         async def _handle() -> None:
             try:
@@ -879,15 +896,20 @@ class SlimProtoCLI:
                 )
                 if not cometd_request.get("id"):
                     return
-                with suppress(asyncio.QueueFull):
-                    client.queue.put_nowait(
-                        {
-                            "channel": cometd_request["data"]["response"],
-                            "id": cometd_request["id"],
-                            "data": result,
-                            "ext": {"priority": cometd_request["data"].get("priority")},
-                        },
-                    )
+                if is_status:
+                    if run < client.answered_status_runs.get(channel, 0):
+                        return  # a later run was faster: this state is out of date
+                    client.answered_status_runs[channel] = run
+                    self._drop_waiting_messages(client, channel)
+                # an answer is never left out: the client waits for it
+                client.queue.put_nowait(
+                    {
+                        "channel": channel,
+                        "id": cometd_request["id"],
+                        "data": result,
+                        "ext": {"priority": cometd_request["data"].get("priority")},
+                    },
+                )
             except asyncio.CancelledError:
                 pass  # Task was cancelled, clean exit
             except Exception as err:
@@ -1525,20 +1547,20 @@ class SlimProtoCLI:
             )
         ):
             menu = await self._handle_menu(event.player_id)
-            with suppress(asyncio.QueueFull):
-                client.queue.put_nowait(
-                    {
-                        "channel": sub["data"]["response"],
-                        "id": sub["id"],
-                        "data": [
-                            event.player_id,
-                            menu["item_loop"],
-                            "replace",
-                            event.player_id,
-                        ],
-                        "ext": {"priority": sub["data"].get("priority")},
-                    },
-                )
+            self._push_message(
+                client,
+                {
+                    "channel": sub["data"]["response"],
+                    "id": sub["id"],
+                    "data": [
+                        event.player_id,
+                        menu["item_loop"],
+                        "replace",
+                        event.player_id,
+                    ],
+                    "ext": {"priority": sub["data"].get("priority")},
+                },
+            )
 
     def push_show_briefly(
         self,
@@ -1589,15 +1611,37 @@ class SlimProtoCLI:
             )
             if client.player_id != player_id or not sub:
                 continue
-            with suppress(asyncio.QueueFull):
-                client.queue.put_nowait(
-                    {
-                        "channel": sub["data"]["response"],
-                        "id": sub["id"],
-                        "data": {"display": display},
-                        "ext": {"priority": sub["data"].get("priority")},
-                    },
-                )
+            self._push_message(
+                client,
+                {
+                    "channel": sub["data"]["response"],
+                    "id": sub["id"],
+                    "data": {"display": display},
+                    "ext": {"priority": sub["data"].get("priority")},
+                },
+            )
+
+    def _push_message(self, client: CometDClient, message: CometDResponse) -> None:
+        """
+        Queue a message the client did not ask for, unless it is too far behind.
+
+        :param client: The CometD client to send the message to.
+        :param message: The message.
+        """
+        if client.queue.qsize() < MAX_WAITING_MESSAGES:
+            client.queue.put_nowait(message)
+
+    def _drop_waiting_messages(self, client: CometDClient, channel: str) -> None:
+        """
+        Drop the messages for a channel that were not sent to the client yet.
+
+        :param client: The CometD client whose messages are looked at.
+        :param channel: The channel whose messages are dropped.
+        """
+        for _ in range(client.queue.qsize()):
+            message = client.queue.get_nowait()
+            if message["channel"] != channel:
+                client.queue.put_nowait(message)
 
     async def _do_periodic(self) -> None:
         """Execute periodic sending of state and cleanup."""
@@ -1670,8 +1714,7 @@ class SlimProtoCLI:
             messages, sender_address, language
         )
         for msg in response:
-            with suppress(asyncio.QueueFull):
-                client.queue.put_nowait(cast("CometDResponse", msg))
+            client.queue.put_nowait(cast("CometDResponse", msg))
 
 
 def dict_to_strings(source: dict) -> list[str]:
